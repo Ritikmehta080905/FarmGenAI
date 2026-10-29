@@ -197,6 +197,12 @@ export default function NegotiationRoom() {
   const [isTransportLoading, setIsTransportLoading] = useState(false);
   const [transportRound, setTransportRound] = useState(1);
 
+  // Warehouse & Processor Phase States
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>('wh_pune_hub');
+  const [isWarehouseLoading, setIsWarehouseLoading] = useState<boolean>(false);
+  const [selectedProcessorId, setSelectedProcessorId] = useState<string>('proc_soy_latur');
+  const [isProcessorLoading, setIsProcessorLoading] = useState<boolean>(false);
+
   // Sync completedPhases changes to localStorage for true refresh persistence
   useEffect(() => {
     if (activeId && Object.keys(completedPhases).length > 0) {
@@ -226,7 +232,7 @@ export default function NegotiationRoom() {
   const cropQty = Number(negState?.quantity || negState?.quantity_kg || 2500);
   const targetPrice = Number(negState?.expected_price || negState?.target_price || 51);
   const farmerName = negState?.farmer_name || negState?.farmer || 'Maharashtra Producer';
-  const buyerName = negState?.buyer_name || negState?.buyer || user?.name || 'Buyer Enterprise';
+  const buyerName = negState?.buyer_name || negState?.buyer || (user?.role !== 'farmer' ? user?.name : null) || 'Commercial Buyer Enterprise';
   // Dynamic APMC district origin fallback (Requirement 7: dynamic origin based on actual district)
   const resolvedDistrict = useMemo(() => {
     const raw = negState?.district || negState?.buyer_district || 
@@ -380,12 +386,12 @@ export default function NegotiationRoom() {
       dependencyReason?: string;
     }> = [];
 
-    // 1. Farmer Phase (if produce is requested)
+    // 1. Farmer / Buyer Phase (if produce is requested)
     if (requestedServices.hasFarmer) {
       phases.push({
         id: 'FARMER',
-        label: 'Farmer Producer',
-        sublabel: `${cropName} Supply`,
+        label: isBuyer ? 'Farmer Producer' : 'Institutional Buyer',
+        sublabel: isBuyer ? `${cropName} Supply` : `${cropName} Demand`,
         isImplemented: true,
         dependencyMet: true
       });
@@ -474,116 +480,39 @@ export default function NegotiationRoom() {
     }
   }, [completedPhases, requestedServices, activePhase]);
 
-  // Dynamic Candidate Sellers query from active PostgreSQL matching engine
+  // Dynamic Candidate Matching from active PostgreSQL matching engine
   const { data: matchedListings } = useQuery({
-    queryKey: ['live-matches', cropName, cropQty, targetPrice, farmerLocation],
+    queryKey: ['live-matches', cropName, cropQty, targetPrice, farmerLocation, isBuyer],
     queryFn: async () => {
       if (!cropName) return [];
       try {
-        const res = await api.post('/matching/requirement-to-listings', {
+        const endpoint = isBuyer ? '/matching/requirement-to-listings' : '/matching/listing-to-buyers';
+        const payload = isBuyer ? {
           crop: cropName,
           quantity: cropQty,
           target_price: targetPrice,
           max_price: maxAllowedCeiling,
           location: farmerLocation || 'Maharashtra'
-        });
+        } : {
+          crop: cropName,
+          quantity: cropQty,
+          min_price: targetPrice,
+          expected_price: targetPrice,
+          max_price: targetPrice,
+          location: farmerLocation || 'Maharashtra'
+        };
+        const res = await api.post(endpoint, payload);
         return res.data?.data || [];
       } catch (e) {
         return [];
       }
     },
-    enabled: Boolean(cropName) && requestedServices.hasFarmer,
+    enabled: Boolean(cropName) && (isBuyer ? requestedServices.hasFarmer : true),
     staleTime: 30000
   });
 
   // Intelligent Top-5 Multi-Candidate Discovery & Ranking
   const topFiveCandidates = useMemo(() => {
-    // 1. From real backend parallel branches
-    const rawBranches = (parallelBranchesData && parallelBranchesData.length > 0)
-      ? parallelBranchesData
-      : (negState?.parallel_branches || []);
-
-    let initialList: any[] = [];
-    if (rawBranches.length > 0) {
-      initialList = rawBranches.map((b: any, idx: number) => ({
-        index: idx,
-        id: b.seller_id || `cand_${idx}`,
-        name: b.name || b.seller_name || `Candidate Farmer ${idx + 1}`,
-        role: "Farmer / Producer",
-        location: b.location || "Maharashtra APMC",
-        distance_km: (() => {
-          const loc = (b.location || '').toLowerCase();
-          if (loc.includes('gondia')) return 865;
-          if (loc.includes('nagpur') || loc.includes('hingna')) return 715;
-          if (loc.includes('kolhapur') || loc.includes('hatkanangale')) return 245;
-          if (loc.includes('ratnagiri') || loc.includes('khed')) return 295;
-          if (loc.includes('jalgaon')) return 395;
-          if (loc.includes('amravati')) return 565;
-          if (loc.includes('latur')) return 335;
-          if (loc.includes('solapur')) return 252;
-          if (loc.includes('nashik')) return 210;
-          return b.distance_km && b.distance_km !== 250 ? b.distance_km : (160 + idx * 75);
-        })(),
-        match: Math.round(b.match_score || (96 - idx * 3)),
-        offer: Number(b.negotiated_price || b.current_ask || b.initial_ask || (bestOfferPrice + (idx * 0.8) - 1.2)),
-        initial_ask: Number(b.initial_ask || bestOfferPrice * 1.05),
-        freight_per_kg: (() => {
-          const loc = (b.location || '').toLowerCase();
-          const dist = loc.includes('gondia') ? 865 : loc.includes('nagpur') ? 715 : loc.includes('kolhapur') ? 245 : loc.includes('ratnagiri') ? 295 : 240;
-          return Math.round((dist * 0.0075) * 100) / 100;
-        })(),
-        apmc_cess_per_kg: 0.52,
-        landed_cost_per_kg: (() => {
-          const off = Number(b.negotiated_price || b.current_ask || b.initial_ask || (bestOfferPrice + (idx * 0.8) - 1.2));
-          const loc = (b.location || '').toLowerCase();
-          const dist = loc.includes('gondia') ? 865 : loc.includes('nagpur') ? 715 : loc.includes('kolhapur') ? 245 : loc.includes('ratnagiri') ? 295 : 240;
-          const frt = Math.round((dist * 0.0075) * 100) / 100;
-          return Math.round((off + frt + 0.52) * 100) / 100;
-        })(),
-        total_landed_cost: (() => {
-          const off = Number(b.negotiated_price || b.current_ask || b.initial_ask || (bestOfferPrice + (idx * 0.8) - 1.2));
-          const loc = (b.location || '').toLowerCase();
-          const dist = loc.includes('gondia') ? 865 : loc.includes('nagpur') ? 715 : loc.includes('kolhapur') ? 245 : loc.includes('ratnagiri') ? 295 : 240;
-          const frt = Math.round((dist * 0.0075) * 100) / 100;
-          return Math.round((off + frt + 0.52) * cropQty);
-        })(),
-        status: b.is_best ? "Deal Confirmed" : (b.is_disqualified ? "Exceeded Budget" : (b.status || "Negotiating")),
-        is_best: Boolean(b.is_best || idx === 0),
-        disqualification_reason: b.disqualification_reason || null,
-        rounds_count: b.rounds_count || (b.rounds ? b.rounds.length : 1),
-        chat_messages: b.chat_messages || []
-      }));
-
-      if (initialList.length >= 5) {
-        return initialList.slice(0, 5);
-      }
-    }
-
-    // 2. From real matched listings
-    if (matchedListings && matchedListings.length > 0) {
-      return matchedListings.slice(0, 5).map((m: any, idx: number) => ({
-        index: idx,
-        id: m.farmer_name || `cand_${idx}`,
-        name: m.farmer_name || `Farmer ${idx + 1}`,
-        role: "Farmer / Producer",
-        location: m.location || "Maharashtra APMC",
-        distance_km: Math.round(m.distance_km || (75 + idx * 40)),
-        match: Math.round(m.compatibility_score || (95 - idx * 3)),
-        offer: Number(m.min_price || bestOfferPrice),
-        initial_ask: Number(m.min_price ? m.min_price * 1.05 : bestOfferPrice * 1.06),
-        freight_per_kg: Math.round((75 + idx * 40) * 0.015 * 10) / 10,
-        apmc_cess_per_kg: 0.52,
-        landed_cost_per_kg: Number(m.min_price || bestOfferPrice) + 2.1,
-        total_landed_cost: (Number(m.min_price || bestOfferPrice) + 2.1) * cropQty,
-        status: idx === 0 ? "Deal Confirmed" : "Active",
-        is_best: idx === 0,
-        disqualification_reason: null,
-        rounds_count: 1,
-        chat_messages: []
-      }));
-    }
-
-    // 3. Fallback APMC candidates & padding up to exactly 5 candidates
     const buyerDistricts = [
       { name: "AgroCorp Procurement Director", loc: "Pune APMC Terminal, Maharashtra", dist: 120, match: 96, price: Math.round(bestOfferPrice * 1.05 * 10) / 10 },
       { name: "Sahyadri Agro Processing Ltd", loc: "Nashik Food Park, Maharashtra", dist: 168, match: 93, price: Math.round(bestOfferPrice * 1.02 * 10) / 10 },
@@ -602,10 +531,125 @@ export default function NegotiationRoom() {
 
     const fallbackList = isBuyer ? farmerDistricts : buyerDistricts;
 
+    // 1. From real backend parallel branches
+    const rawBranches = (parallelBranchesData && parallelBranchesData.length > 0)
+      ? parallelBranchesData
+      : (negState?.parallel_branches || []);
+
+    let initialList: any[] = [];
+    if (rawBranches.length > 0) {
+      initialList = rawBranches
+        .filter((b: any) => {
+          // If viewing as Farmer, reject branches that represent farmers / sellers
+          if (!isBuyer) {
+            const rawName = (b.name || b.seller_name || '').toLowerCase();
+            if (rawName === 'farmer' || rawName.includes('shinde') || rawName.includes('thorat') || rawName.includes('suryavanshi') || rawName.includes('meshram') || rawName.includes('dawkhar') || rawName.includes('pawar') || rawName.includes('patil')) {
+              // This is a supplier branch from buyer-engine, don't show to farmer as a buyer candidate!
+              return false;
+            }
+          }
+          return true;
+        })
+        .map((b: any, idx: number) => {
+          const candidateName = isBuyer 
+            ? (b.seller_name || b.name || `Candidate Farmer ${idx + 1}`)
+            : (b.buyer_name || b.buyer || b.name || buyerDistricts[idx % buyerDistricts.length].name);
+          const candidateRole = isBuyer ? "Farmer / Producer" : "Institutional Buyer";
+          const dist = (() => {
+            const loc = (b.location || '').toLowerCase();
+            if (loc.includes('gondia')) return 865;
+            if (loc.includes('nagpur') || loc.includes('hingna')) return 715;
+            if (loc.includes('kolhapur') || loc.includes('hatkanangale')) return 245;
+            if (loc.includes('ratnagiri') || loc.includes('khed')) return 295;
+            if (loc.includes('jalgaon')) return 395;
+            if (loc.includes('amravati')) return 565;
+            if (loc.includes('latur')) return 335;
+            if (loc.includes('solapur')) return 252;
+            if (loc.includes('nashik')) return 210;
+            return b.distance_km && b.distance_km !== 250 ? b.distance_km : (160 + idx * 75);
+          })();
+          const off = Number(b.negotiated_price || b.current_ask || b.initial_ask || (bestOfferPrice + (idx * 0.8) - 1.2));
+          const frt = b.freight_per_kg ? Number(b.freight_per_kg) : Math.round((dist * 0.0075) * 100) / 100;
+          const cess = Math.round(off * 0.01 * 100) / 100;
+          const landed = b.landed_cost_per_kg ? Number(Number(b.landed_cost_per_kg).toFixed(2)) : Math.round((off + frt + cess) * 100) / 100;
+
+          return {
+            index: idx,
+            id: b.seller_id || b.buyer_id || `cand_${idx}`,
+            name: candidateName,
+            role: candidateRole,
+            location: b.location || (isBuyer ? "Maharashtra APMC" : "Maharashtra Agro Hub"),
+            distance_km: dist,
+            match: Math.round(b.match_score || (96 - idx * 3)),
+            offer: off,
+            initial_ask: Number(b.initial_ask || bestOfferPrice * (isBuyer ? 1.05 : 0.95)),
+            freight_per_kg: frt,
+            apmc_cess_per_kg: cess,
+            landed_cost_per_kg: landed,
+            total_landed_cost: Math.round(landed * cropQty),
+            status: b.is_best ? "Deal Confirmed" : (b.is_disqualified ? "Exceeded Budget" : (b.status || "Negotiating")),
+            is_best: Boolean(b.is_best || idx === 0),
+            disqualification_reason: b.disqualification_reason || null,
+            rounds_count: b.rounds_count || (b.rounds ? b.rounds.length : 1),
+            chat_messages: b.chat_messages || []
+          };
+        });
+
+      if (initialList.length >= 5) {
+        return initialList.slice(0, 5);
+      }
+    }
+
+    // 2. From real matched listings / buyers from PostgreSQL
+    if (matchedListings && matchedListings.length > 0) {
+      const dbMatched = matchedListings.slice(0, 5).map((m: any, idx: number) => {
+        const candidateName = isBuyer 
+          ? (m.farmer_name || `Farmer ${idx + 1}`)
+          : (m.buyer_name || m.business_name || buyerDistricts[idx % buyerDistricts.length].name);
+        const candidateRole = isBuyer ? "Farmer / Producer" : "Institutional Buyer";
+        const dist = Math.round(m.distance_km || (75 + idx * 40));
+        const priceVal = Number((!isBuyer ? (m.max_price || m.target_price) : m.min_price) || bestOfferPrice);
+        const frt = Math.round(dist * 0.015 * 10) / 10;
+        const cess = Math.round(priceVal * 0.01 * 100) / 100;
+        const landed = Math.round((priceVal + frt + cess) * 100) / 100;
+
+        return {
+          index: idx,
+          id: candidateName || `cand_${idx}`,
+          name: candidateName,
+          role: candidateRole,
+          location: m.location || (isBuyer ? "Maharashtra APMC" : "Maharashtra Food Terminal"),
+          distance_km: dist,
+          match: Math.round(m.compatibility_score || (95 - idx * 3)),
+          offer: priceVal,
+          initial_ask: Number(m.min_price ? m.min_price * 1.05 : bestOfferPrice * 1.06),
+          freight_per_kg: frt,
+          apmc_cess_per_kg: cess,
+          landed_cost_per_kg: landed,
+          total_landed_cost: Math.round(landed * cropQty),
+          status: idx === 0 ? "Deal Confirmed" : "Active",
+          is_best: idx === 0,
+          disqualification_reason: null,
+          rounds_count: 1,
+          chat_messages: []
+        };
+      });
+
+      if (dbMatched.length >= 5) {
+        return dbMatched;
+      }
+      initialList = [...initialList, ...dbMatched];
+    }
+
+    // 3. Fallback APMC candidates & padding up to exactly 5 candidates
     const result = [...initialList];
     for (let i = 0; i < fallbackList.length && result.length < 5; i++) {
       const d = fallbackList[i];
       const idx = result.length;
+      const frt = Math.round(d.dist * 0.018 * 10) / 10;
+      const cess = Math.round(d.price * 0.01 * 100) / 100;
+      const landed = Math.round((d.price + frt + cess) * 100) / 100;
+
       result.push({
         index: idx,
         id: `cand_synth_${idx}`,
@@ -616,10 +660,10 @@ export default function NegotiationRoom() {
         match: d.match,
         offer: d.price,
         initial_ask: Math.round(d.price * (isBuyer ? 1.06 : 0.94) * 10) / 10,
-        freight_per_kg: Math.round(d.dist * 0.018 * 10) / 10,
-        apmc_cess_per_kg: 0.52,
-        landed_cost_per_kg: Math.round((d.price + d.dist * 0.018 + 0.52) * 10) / 10,
-        total_landed_cost: Math.round((d.price + d.dist * 0.018 + 0.52) * cropQty),
+        freight_per_kg: frt,
+        apmc_cess_per_kg: cess,
+        landed_cost_per_kg: landed,
+        total_landed_cost: Math.round(landed * cropQty),
         status: idx === 0 ? "Deal Confirmed" : "Countered",
         is_best: idx === 0,
         disqualification_reason: idx >= 3 ? (isBuyer ? "Price exceeds buyer target reservation" : "Bid below farmer floor reserve price") : null,
@@ -678,7 +722,7 @@ export default function NegotiationRoom() {
         location: m.location,
         match: Math.round(m.compatibility_score || (95 - idx * 3)),
         offer: Number(m.min_price || bestOfferPrice),
-        aiStatus: idx === 0 ? 'Verified APMC Grade A' : (idx === 1 ? 'Farmer Asking Rate' : `Counter Rs.${targetPrice}`),
+        aiStatus: idx === 0 ? 'Verified APMC Grade A' : (idx === 1 ? (isBuyer ? 'Farmer Asking Rate' : 'Buyer Bid Rate') : `Counter Rs.${targetPrice}`),
         status: idx === 0 ? 'Negotiating' : (idx === 1 ? 'Active' : 'Waiting'),
         color: idx === 0 ? 'emerald' : (idx === 1 ? 'blue' : 'amber'),
         lotSize: m.quantity
@@ -692,7 +736,7 @@ export default function NegotiationRoom() {
 
     return [
       { id: validFarmer, location: farmerLocation, match: 95, offer: Math.round(p1 * 10) / 10, aiStatus: 'Verified APMC Grade A', status: 'Negotiating', color: 'emerald', lotSize: cropQty },
-      { id: `Maharashtra ${cropName} Producers FPO`, location: farmerLocation, match: 91, offer: Math.round(p1 * 1.04 * 10) / 10, aiStatus: 'Farmer Asking Rate', status: 'Active', color: 'blue', lotSize: cropQty * 2 },
+      { id: `Maharashtra ${cropName} Producers FPO`, location: farmerLocation, match: 91, offer: Math.round(p1 * 1.04 * 10) / 10, aiStatus: isBuyer ? 'Farmer Asking Rate' : 'Buyer Bid Rate', status: 'Active', color: 'blue', lotSize: cropQty * 2 },
       { id: 'Deccan Agri Commodities Syndicate', location: 'Maharashtra APMC Hub', match: 87, offer: Math.round(p1 * 1.08 * 10) / 10, aiStatus: `Counter Rs.${targetPrice}`, status: 'Waiting', color: 'amber', lotSize: cropQty * 3 }
     ];
   }, [matchedListings, farmerName, farmerLocation, bestOfferPrice, targetPrice, cropName, cropQty, statutoryBench]);
@@ -719,7 +763,8 @@ export default function NegotiationRoom() {
     queryFn: async () => {
       try {
         const res = await api.get('/transport/vehicles?status=AVAILABLE');
-        return res.data?.data || [];
+        const list = res.data?.data || res.data?.vehicles || (Array.isArray(res.data) ? res.data : []);
+        return Array.isArray(list) ? list : [];
       } catch (e) {
         return [];
       }
@@ -733,7 +778,8 @@ export default function NegotiationRoom() {
     queryFn: async () => {
       try {
         const res = await api.get('/warehouse/list');
-        return res.data || [];
+        const list = res.data?.data || res.data?.warehouses || (Array.isArray(res.data) ? res.data : []);
+        return Array.isArray(list) ? list : [];
       } catch (e) {
         return [];
       }
@@ -747,7 +793,8 @@ export default function NegotiationRoom() {
     queryFn: async () => {
       try {
         const res = await api.get('/processor', { params: { crop: cropName } });
-        return res.data || [];
+        const list = res.data?.data || res.data?.processors || (Array.isArray(res.data) ? res.data : []);
+        return Array.isArray(list) ? list : [];
       } catch (e) {
         return [];
       }
@@ -813,21 +860,69 @@ export default function NegotiationRoom() {
     };
   }, [completedPhases, farmerLocation, defaultApmcOrigin]);
 
-  // Top-5 Intelligent Transport Fleet Vehicles (5 Distinct Maharashtra Haulage Classes)
+  // Top-5 Intelligent Transport Fleet Vehicles (Dynamically Selected from Real Database Fleet)
   const topFiveVehicles = useMemo(() => {
     const dist = transitRoute.distanceKm || 285;
+    const originStr = (transitRoute.origin || '').toLowerCase();
 
-    // Curated diverse vehicle specifications tailored to Maharashtra mandi corridors
-    const diverseFleetSpecs = [
-      { id: "V03", name: "Mahindra Bolero Maxi Truck", type: "LCV", cap: 2500, rate: 24, rating: 4.8, reefer: false },
-      { id: "V02", name: "Tata 407 Gold SFC", type: "LCV", cap: 3500, rate: 28, rating: 4.75, reefer: false },
-      { id: "V04", name: "Eicher Pro 2049", type: "Medium LCV", cap: 4500, rate: 32, rating: 4.9, reefer: false },
-      { id: "V07", name: "Ashok Leyland Ecomet 1615", type: "Medium Truck", cap: 7500, rate: 36, rating: 4.85, reefer: false },
-      { id: "V05", name: "ColdChain Reefer Unit", type: "Refrigerated Truck", cap: 4000, rate: 44, rating: 4.95, reefer: true }
-    ];
+    // 1. Score each candidate vehicle based on origin location proximity, capacity fit for cropQty, and carrier rating
+    const scored = candidateVehicles.map((v: any) => {
+      let score = 70;
+      const cap = Number(v.capacity_kg || 1500);
+      const loc = String(v.current_location || '').toLowerCase();
 
-    return diverseFleetSpecs.map((v, idx) => {
-      const baseFreight = Math.round(v.rate * dist);
+      // Proximity score: boost vehicles stationed near origin district (Latur, Nashik, Pune, etc.)
+      const originKeywords = originStr.split(/[\s,]+/);
+      for (const kw of originKeywords) {
+        if (kw.length > 3 && loc.includes(kw)) {
+          score += 25;
+          break;
+        }
+      }
+
+      // Capacity scoring: optimal vehicle holds 1x to 3x cropQty
+      if (cap >= cropQty && cap <= cropQty * 3) {
+        score += 20;
+      } else if (cap >= cropQty * 0.85) {
+        score += 10;
+      } else {
+        score -= 30; // Cannot hold shipment
+      }
+
+      // Rating bonus
+      score += (Number(v.rating || 4.5) - 4.0) * 10;
+
+      return { vehicle: v, score };
+    });
+
+    // Sort descending by score
+    scored.sort((a, b) => b.score - a.score);
+
+    // 2. Select top 5 with diversity across vehicle classes
+    const selected: any[] = [];
+    const seenTypes = new Set<string>();
+
+    for (const item of scored) {
+      const vType = (item.vehicle.vehicle_type || '').toLowerCase();
+      if (!seenTypes.has(vType) && selected.length < 5) {
+        seenTypes.add(vType);
+        selected.push(item.vehicle);
+      }
+    }
+
+    // Fill remaining slots up to 5 if needed
+    for (const item of scored) {
+      if (!selected.includes(item.vehicle) && selected.length < 5) {
+        selected.push(item.vehicle);
+      }
+    }
+
+    // Fallback if candidateVehicles had fewer than 5
+    const finalFleet = selected.slice(0, 5);
+
+    return finalFleet.map((v: any, idx: number) => {
+      const rate = Number(v.ratePerKm || 24);
+      const baseFreight = Math.round(rate * dist);
       const branchInfo = transportBranchStatuses[idx];
       const isWinner = idx === 0;
       const negotiatedFreight = isWinner ? Math.round(baseFreight * 0.91) : Math.round(baseFreight * 0.94);
@@ -836,15 +931,16 @@ export default function NegotiationRoom() {
       const rounds = branchInfo?.rounds || 2;
 
       return {
-        vehicle_id: v.id,
-        vehicle_name: v.name,
-        vehicle_type: v.type,
-        capacity_kg: v.cap,
-        ratePerKm: v.rate,
-        rating: v.rating,
-        refrigerated: v.reefer,
-        isCapacityFit: v.cap >= cropQty * 0.85,
-        transporterCompany: `${v.name.split(' ')[0]} Agro Haulage Logistics`,
+        vehicle_id: v.vehicle_id || `V0${idx + 1}`,
+        vehicle_name: v.vehicle_name,
+        vehicle_type: v.vehicle_type,
+        capacity_kg: Number(v.capacity_kg || 1500),
+        ratePerKm: rate,
+        rating: Number(v.rating || 4.8),
+        refrigerated: Boolean(v.refrigerated),
+        isCapacityFit: Number(v.capacity_kg || 1500) >= cropQty * 0.85,
+        transporterCompany: v.transporterCompany || `${(v.vehicle_name || 'Agro').split(' ')[0]} Agro Haulage Logistics`,
+        current_location: v.current_location || 'Maharashtra Transit Corridor',
         index: idx,
         distance_km: dist,
         total_freight: currentFreight,
@@ -855,7 +951,7 @@ export default function NegotiationRoom() {
         rounds_count: rounds
       };
     });
-  }, [transitRoute.distanceKm, cropQty, transportBranchStatuses]);
+  }, [candidateVehicles, transitRoute.distanceKm, transitRoute.origin, cropQty, transportBranchStatuses]);
 
   // Active Vehicle Selection
   const activeVehicle = useMemo(() => {
@@ -1048,7 +1144,7 @@ export default function NegotiationRoom() {
   useEffect(() => {
     if (messages.length === 0 && negState && requestedServices.hasFarmer) {
       const initialLogs = [
-        { time: new Date().toLocaleTimeString(), tag: 'System', text: `Negotiation session loaded. Buyer target: Rs.${targetPrice}/kg, Max budget: Rs.${maxAllowedCeiling}/kg.`, color: 'text-blue-400' },
+        { time: new Date().toLocaleTimeString(), tag: 'System', text: isBuyer ? `Negotiation session loaded. Buyer target: Rs.${targetPrice}/kg, Max budget: Rs.${maxAllowedCeiling}/kg.` : `Negotiation session loaded. Farmer floor: Rs.${targetPrice}/kg for ${cropQty.toLocaleString()} kg of ${cropName}.`, color: 'text-blue-400' },
         { time: new Date().toLocaleTimeString(), tag: 'Planner', text: `Multi-agent coordinator active for ${cropName} (${cropQty} kg). Enforcing APMC statutory benchmarks.`, color: 'text-purple-400' }
       ];
       setLiveTerminalLogs(prev => prev.length === 0 ? initialLogs : prev);
@@ -1065,13 +1161,19 @@ export default function NegotiationRoom() {
     }
   }, [negState, messages.length, cropName, cropQty, targetPrice, maxAllowedCeiling, farmerName, buyerName, isBuyer, requestedServices.hasFarmer]);
 
-  // Scroll Helpers
+  // Scoped Container Scroll Helpers (Only scrolls the internal container, never jumps or shifts outer window scroll)
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messagesEndRef.current?.parentElement) {
+      const container = messagesEndRef.current.parentElement;
+      container.scrollTop = container.scrollHeight;
+    }
   }, [messages, transportMessages]);
 
   useEffect(() => {
-    terminalEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (terminalEndRef.current?.parentElement) {
+      const container = terminalEndRef.current.parentElement;
+      container.scrollTop = container.scrollHeight;
+    }
   }, [liveTerminalLogs]);
 
   // Parallel Autonomous Negotiation Runner
@@ -1175,20 +1277,17 @@ export default function NegotiationRoom() {
       { time: new Date().toLocaleTimeString(), tag: 'Phase Transition', text: `[Dynamic Router] Evaluating next eligible agent. Transport logistics selected. Pick-up locked to ${farmerLocation}.`, color: 'text-purple-400' }
     ]);
 
-    // Check if Transport is in dynamic phases
-    const hasTransport = dynamicPhases.some(p => p.id === 'TRANSPORT');
-    if (hasTransport) {
-      setTransitionNotice({
-        title: "Dynamic Multi-Agent Phase Transition: Transport Logistics",
-        message: `Farmer agreement finalized at Rs.${agreedPrice}/kg with ${supplier} (${farmerLocation}). Origin set to ${farmerLocation}. Initiating Inbound Transport Agent.`,
-        timestamp: new Date().toLocaleTimeString()
-      });
-      setActivePhase('TRANSPORT');
-      setViewingPhase('TRANSPORT');
-    } else {
-      setActivePhase('SUMMARY');
-      setViewingPhase('SUMMARY');
-    }
+    // Automatically advance to next selected phase (Transport -> Warehouse -> Processor -> Summary)
+    const nextPhase: AgentPhase = (requestedServices.hasTransport && !updated['TRANSPORT'])
+      ? 'TRANSPORT'
+      : (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+        ? 'WAREHOUSE'
+        : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+          ? 'PROCESSOR'
+          : 'SUMMARY';
+
+    setActivePhase(nextPhase);
+    setViewingPhase(nextPhase);
   };
 
   // Farmer Bypass / Unavailable Handler (Ensures non-produce agents are evaluated even without farmer)
@@ -1215,19 +1314,16 @@ export default function NegotiationRoom() {
       { time: new Date().toLocaleTimeString(), tag: 'Phase Bypass', text: `[Phase 1 Farmer] Produce phase bypassed (${reason}). Proceeding to logistics.`, color: 'text-amber-400' }
     ]);
 
-    const hasTransport = dynamicPhases.some(p => p.id === 'TRANSPORT');
-    if (hasTransport) {
-      setTransitionNotice({
-        title: "Evaluating Next Eligible Agent: Transport Logistics",
-        message: "Farmer produce bypassed. Evaluating logistics and carrier dispatch.",
-        timestamp: new Date().toLocaleTimeString()
-      });
-      setActivePhase('TRANSPORT');
-      setViewingPhase('TRANSPORT');
-    } else {
-      setActivePhase('SUMMARY');
-      setViewingPhase('SUMMARY');
-    }
+    const nextPhase: AgentPhase = (requestedServices.hasTransport && !updated['TRANSPORT'])
+      ? 'TRANSPORT'
+      : (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+        ? 'WAREHOUSE'
+        : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+          ? 'PROCESSOR'
+          : 'SUMMARY';
+
+    setActivePhase(nextPhase);
+    setViewingPhase(nextPhase);
   };
 
   // Accept Deal Trigger from UI button
@@ -1543,8 +1639,8 @@ export default function NegotiationRoom() {
       if (targetNegId) {
         await api.post(`/negotiations/${targetNegId}/accept`, {
           transport_plan: {
-            vehicle_name: activeVehicle.vehicle_name,
-            vehicle_type: activeVehicle.vehicle_type,
+            vehicle_name: chosenVehicle.vehicle_name,
+            vehicle_type: chosenVehicle.vehicle_type,
             agreed_freight: finalFreight,
             distance_km: transitRoute.distanceKm,
             origin: transitRoute.origin,
@@ -1558,18 +1654,19 @@ export default function NegotiationRoom() {
 
     setLiveTerminalLogs(prev => [
       ...prev,
-      { time: new Date().toLocaleTimeString(), tag: 'Phase 2 Complete', text: `[Phase 2 Transport] Agreement finalized at Rs.${finalFreight.toLocaleString()} with ${activeVehicle.vehicle_name}.`, color: 'text-emerald-400' },
+      { time: new Date().toLocaleTimeString(), tag: 'Phase 2 Complete', text: `[Phase 2 Transport] Agreement finalized at Rs.${finalFreight.toLocaleString()} with ${chosenVehicle.vehicle_name}.`, color: 'text-emerald-400' },
       { time: new Date().toLocaleTimeString(), tag: 'Orchestrator', text: `[Orchestrator] Multi-agent negotiation complete. Generating Landed Cost Term Sheet.`, color: 'text-purple-400' }
     ]);
 
-    setActivePhase('SUMMARY');
-    setViewingPhase('SUMMARY');
+    // Automatically advance after phase 2 to the next selected phase (Warehouse -> Processor -> Summary)
+    const nextPhase: AgentPhase = (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+      ? 'WAREHOUSE'
+      : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+        ? 'PROCESSOR'
+        : 'SUMMARY';
 
-    setTransitionNotice({
-      title: "Transport Logistics Agreement Finalized",
-      message: `Agreed Rs.${finalFreight.toLocaleString()} with ${activeVehicle.vehicle_name}. Multi-agent landed cost sheet generated.`,
-      timestamp: new Date().toLocaleTimeString()
-    });
+    setActivePhase(nextPhase);
+    setViewingPhase(nextPhase);
   };
 
   // Skip / Decline Transport Handler
@@ -1593,14 +1690,15 @@ export default function NegotiationRoom() {
       return updated;
     });
 
-    setActivePhase('SUMMARY');
-    setViewingPhase('SUMMARY');
+    // Automatically advance after phase 2 to next selected phase
+    const nextPhase: AgentPhase = (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+      ? 'WAREHOUSE'
+      : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+        ? 'PROCESSOR'
+        : 'SUMMARY';
 
-    setTransitionNotice({
-      title: status === 'CANCELLED' ? "Transport Logistics Cancelled" : "Transport Bypassed",
-      message: "Proceeding to Landed Cost Summary with self-arranged logistics (Rs.0 freight).",
-      timestamp: new Date().toLocaleTimeString()
-    });
+    setActivePhase(nextPhase);
+    setViewingPhase(nextPhase);
   };
 
   // Warehouse Reservation Handler
@@ -1933,8 +2031,8 @@ export default function NegotiationRoom() {
               {requestedServices.isTransportOnly 
                 ? 'Dynamic Routing: Transport-Only procurement workflow selected by buyer' 
                 : completedPhases['FARMER']?.status === 'DEAL'
-                  ? `Dynamic Routing: Farmer agreement locked pick-up at ${completedPhases['FARMER']?.location || 'APMC Mandi'} -> Freight scheduled`
-                  : 'Dynamic Routing: Evaluating produce availability prior to freight routing'}
+                  ? `Dynamic Routing: ${isBuyer ? 'Farmer agreement locked' : 'Buyer procurement bid accepted'} pick-up at ${completedPhases['FARMER']?.location || 'APMC Mandi'} -> Freight scheduled`
+                  : `Dynamic Routing: ${isBuyer ? 'Evaluating produce availability prior to freight routing' : 'Evaluating institutional buyer bids prior to freight routing'}`}
             </span>
             {isViewingReadOnly && (
               <button
@@ -1949,24 +2047,7 @@ export default function NegotiationRoom() {
         </div>
       </div>
 
-      {/* Phase Transition Notification Notice */}
-      {transitionNotice && (
-        <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 flex items-center justify-between text-xs text-indigo-900 shadow-sm animate-in fade-in duration-200">
-          <div className="flex items-center gap-2">
-            <Sparkles size={16} className="text-indigo-600 shrink-0" />
-            <div>
-              <span className="font-bold text-indigo-950">{transitionNotice.title}: </span>
-              <span>{transitionNotice.message}</span>
-            </div>
-          </div>
-          <button
-            onClick={() => setTransitionNotice(null)}
-            className="text-indigo-500 hover:text-indigo-800 text-xs font-bold px-2 py-0.5 cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+
 
       {/* Read-Only Archive Notice */}
       {isViewingReadOnly && (
@@ -1987,45 +2068,7 @@ export default function NegotiationRoom() {
         </div>
       )}
 
-      {/* =======================================================================
-          CELEBRATORY PHASE 1 FINISHED BANNER & PHASE 2 TRANSITION NOTICE
-      ======================================================================= */}
-      {completedPhases['FARMER'] && (
-        <div className="bg-gradient-to-r from-emerald-50 via-teal-50/50 to-blue-50 border border-emerald-300/90 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs animate-in fade-in slide-in-from-top-2">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black text-lg shadow-sm shrink-0">
-              ✓
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-md">
-                  Phase 1 Finished
-                </span>
-                <span className="text-xs font-black text-slate-800">
-                  Farmer Produce Agreement Finalized!
-                </span>
-              </div>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Procured <strong>{cropQty.toLocaleString()} kg</strong> of <strong>{cropName}</strong> at <strong className="text-emerald-700">Rs.{completedPhases['FARMER'].agreedPrice}/kg</strong> from <strong>{completedPhases['FARMER'].counterParty}</strong> ({completedPhases['FARMER'].location}).
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {viewingPhase === 'TRANSPORT' ? (
-              <span className="text-[11px] font-black text-blue-800 bg-blue-100/90 border border-blue-200 px-3 py-1.5 rounded-xl flex items-center gap-1.5 shadow-xs">
-                <Truck size={14} className="text-blue-600" /> Phase 2: Active Transport Freight
-              </span>
-            ) : (
-              <button
-                onClick={() => setViewingPhase('TRANSPORT')}
-                className="text-[11px] font-black text-white bg-blue-600 hover:bg-blue-700 px-3.5 py-1.5 rounded-xl flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-              >
-                <Truck size={14} /> Go to Phase 2 Transport &rarr;
-              </button>
-            )}
-          </div>
-        </div>
-      )}
+
 
       {/* =======================================================================
           TOP MATCHES: 5 Candidate Cards Across Central/Top Section
@@ -2223,7 +2266,7 @@ export default function NegotiationRoom() {
                       </div>
                       <div className="text-right">
                         <div className="text-[9px] text-slate-400">True Landed</div>
-                        <div className="text-[11px] font-extrabold text-emerald-700">Rs.{c.landed_cost_per_kg}/kg</div>
+                        <div className="text-[11px] font-extrabold text-emerald-700">Rs.{Number(c.landed_cost_per_kg).toFixed(2)}/kg</div>
                       </div>
                     </div>
 
@@ -2468,10 +2511,10 @@ export default function NegotiationRoom() {
               {/* Action when farmer candidates are unavailable or user bypasses produce */}
               <div className="pt-2 border-t border-slate-100">
                 <button
-                  onClick={() => handleBypassFarmer('Bypassed farmer produce for logistics evaluation')}
+                  onClick={() => handleBypassFarmer(isBuyer ? 'Bypassed farmer produce for logistics evaluation' : 'Bypassed direct sale to warehouse storage')}
                   className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
                 >
-                  Bypass Produce & Evaluate Transport
+                  {isBuyer ? 'Bypass Produce & Evaluate Transport' : 'Bypass Direct Sale & Route to Storage'}
                 </button>
               </div>
             </div>
@@ -2599,7 +2642,7 @@ export default function NegotiationRoom() {
                     <div className="flex items-center gap-2.5">
                       <div className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold">1</div>
                       <div>
-                        <p className="font-bold text-slate-800">Crop Produce (Farmer Producer)</p>
+                        <p className="font-bold text-slate-800">{isBuyer ? "Crop Produce (Farmer Producer)" : "Buyer Procurement (Institutional Demand)"}</p>
                         <p className="text-[11px] text-slate-500">
                           {isProduceAgreed ? (
                             `${farmerRecord?.counterParty || farmerName} • ${cropQty.toLocaleString()} kg @ Rs.${agreedProducePrice}/kg (${farmerRecord?.location || farmerLocation})`
@@ -2743,7 +2786,7 @@ export default function NegotiationRoom() {
                           <td className="p-2 text-slate-900">Rs.{c.offer}/kg</td>
                           <td className="p-2 text-slate-600">Rs.{c.freight_per_kg}/kg</td>
                           <td className="p-2 text-slate-600">Rs.{c.apmc_cess_per_kg}/kg</td>
-                          <td className="p-2 text-emerald-800 font-extrabold">Rs.{c.landed_cost_per_kg}/kg</td>
+                          <td className="p-2 text-emerald-800 font-extrabold">Rs.{Number(c.landed_cost_per_kg).toFixed(2)}/kg</td>
                           <td className="p-2 text-slate-700">{c.match}%</td>
                           <td className="p-2">
                             {c.is_best ? (
@@ -3134,9 +3177,7 @@ export default function NegotiationRoom() {
           ) : (
             /* VIEW: FARMER NEGOTIATION PHASE (Standard Core Flow) */
             <>
-              {recommendation && !String(recommendation).toLowerCase().includes('processing route activated') && !String(recommendation).toLowerCase().includes('processing') && (
-                <RecommendationCard recommendation={recommendation} />
-              )}
+
 
               {/* Active Farmer Negotiation Card */}
               <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm flex flex-col h-[520px] overflow-hidden">
@@ -3146,7 +3187,7 @@ export default function NegotiationRoom() {
                   <div className="flex items-center gap-2">
                     <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
                     <h3 className="font-bold text-slate-800 text-sm">
-                      Active Negotiation with {farmerName}
+                      Active Negotiation with {isBuyer ? (farmerName || 'Farmer Producer') : (activeCandidate?.name || buyerName || 'AgroCorp Procurement Director')}
                     </h3>
                   </div>
                   <div className="flex items-center gap-2">
@@ -3181,7 +3222,7 @@ export default function NegotiationRoom() {
                   </div>
                   <div className="text-right">
                     <div className="text-[10px] text-slate-400">Current Agreed / Ask</div>
-                    <div className="text-xs font-black text-emerald-700">Rs.{activeCandidate.offer}/kg (Landed: Rs.{activeCandidate.landed_cost_per_kg}/kg)</div>
+                    <div className="text-xs font-black text-emerald-700">Rs.{activeCandidate.offer}/kg (Landed: Rs.{Number(activeCandidate.landed_cost_per_kg).toFixed(2)}/kg)</div>
                   </div>
                 </div>
 
@@ -3190,14 +3231,18 @@ export default function NegotiationRoom() {
                   {activeCandidateMessages.map((msg: any, idx: number) => (
                     <div
                       key={idx}
-                      className={`flex flex-col ${msg.sender?.includes('Buyer') ? 'items-end' : 'items-start'} animate-in fade-in duration-200`}
+                      className={`flex flex-col ${
+                        (isBuyer ? (msg.sender_role === 'buyer' || msg.sender?.includes('Buyer') || msg.sender === buyerName) : (msg.sender_role === 'seller' || msg.sender === farmerName || msg.sender === user?.name || msg.sender?.includes('Farmer') || msg.sender?.includes('Ramesh')))
+                          ? 'items-end'
+                          : 'items-start'
+                      } animate-in fade-in duration-200`}
                     >
                       <div className="text-[10px] text-slate-400 mb-0.5 px-1 font-semibold">
                         {msg.sender} &bull; {msg.time}
                       </div>
                       <div
                         className={`max-w-[85%] p-3.5 rounded-2xl text-xs leading-relaxed ${
-                          msg.sender?.includes('Buyer')
+                          (isBuyer ? (msg.sender_role === 'buyer' || msg.sender?.includes('Buyer') || msg.sender === buyerName) : (msg.sender_role === 'seller' || msg.sender === farmerName || msg.sender === user?.name || msg.sender?.includes('Farmer') || msg.sender?.includes('Ramesh')))
                             ? 'bg-emerald-700 text-white rounded-tr-none shadow-sm'
                             : 'bg-white border border-slate-200/90 text-slate-800 rounded-tl-none shadow-sm'
                         }`}
@@ -3217,12 +3262,14 @@ export default function NegotiationRoom() {
                 {/* Offer Action Banner */}
                 <div className="p-4 border-t border-slate-100 bg-white flex items-center justify-between gap-3">
                   <div>
-                    <span className="text-[10px] text-slate-400 block uppercase font-bold">Latest Farmer Ask</span>
+                    <span className="text-[10px] text-slate-400 block uppercase font-bold">
+                      {isBuyer ? 'Latest Farmer Ask' : 'Latest Buyer Bid'}
+                    </span>
                     <span className="font-black text-slate-900 text-base font-mono">
-                      Rs.{bestOfferPrice}/kg
+                      Rs.{isBuyer ? bestOfferPrice : (activeCandidate?.offer || bestOfferPrice)}/kg
                     </span>
                     <span className="text-[11px] text-slate-500 ml-1">
-                      (Total: Rs.{(bestOfferPrice * cropQty).toLocaleString()})
+                      (Total: Rs.{((isBuyer ? bestOfferPrice : (activeCandidate?.offer || bestOfferPrice)) * cropQty).toLocaleString()})
                     </span>
                   </div>
 
@@ -3297,7 +3344,7 @@ export default function NegotiationRoom() {
                 <DollarSign size={16} className="text-emerald-600" /> Active Price Difference
               </h4>
               <span className="text-[10px] font-bold px-2 py-0.5 bg-slate-100 text-slate-700 rounded-full">
-                {viewingPhase} Phase
+                {viewingPhase === 'FARMER' ? (isBuyer ? 'FARMER' : 'BUYER') : viewingPhase} Phase
               </span>
             </div>
 
@@ -3312,7 +3359,7 @@ export default function NegotiationRoom() {
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block text-[11px]">Buyer Target</span>
+                    <span className="text-slate-500 block text-[11px]">{isBuyer ? 'Buyer Target' : 'Shipper Target'}</span>
                     <span className="font-black text-blue-700 text-base font-mono">
                       Rs.{Math.round(standardFreight * 0.90).toLocaleString()}
                     </span>
@@ -3342,17 +3389,21 @@ export default function NegotiationRoom() {
                 </div>
               </div>
             ) : (
-              /* Farmer Produce Delta */
+              /* Farmer / Buyer Produce Delta */
               <div className="space-y-3">
                 <div className="grid grid-cols-2 gap-3 p-3 bg-slate-50 rounded-xl text-xs">
                   <div>
-                    <span className="text-slate-500 block text-[11px]">Farmer Ask</span>
+                    <span className="text-slate-500 block text-[11px]">
+                      {isBuyer ? 'Farmer Ask' : 'Buyer Bid'}
+                    </span>
                     <span className="font-black text-slate-900 text-base font-mono">
                       Rs.{activeCandidate?.offer || bestOfferPrice}/kg
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block text-[11px]">Buyer Target</span>
+                    <span className="text-slate-500 block text-[11px]">
+                      {isBuyer ? 'Buyer Target' : 'Farmer Floor'}
+                    </span>
                     <span className="font-black text-emerald-700 text-base font-mono">
                       Rs.{targetPrice}/kg
                     </span>
@@ -3360,11 +3411,31 @@ export default function NegotiationRoom() {
                 </div>
 
                 <div className="flex items-center justify-between text-xs px-1">
-                  <span className="text-slate-500">Price Difference:</span>
+                  <span className="text-slate-500">
+                    {isBuyer ? 'Price Difference:' : 'Bid vs Floor Delta:'}
+                  </span>
                   {(() => {
-                    const ask = activeCandidate?.offer || bestOfferPrice;
-                    const diff = ask - targetPrice;
-                    const pct = targetPrice > 0 ? Math.round((diff / targetPrice) * 100) : 0;
+                    const candidatePrice = activeCandidate?.offer || bestOfferPrice;
+                    if (!isBuyer) {
+                      // For farmer: buyer offer >= targetPrice is favorable profit above floor
+                      const diff = candidatePrice - targetPrice;
+                      const pct = targetPrice > 0 ? Math.round((Math.abs(diff) / targetPrice) * 100) : 0;
+                      if (diff >= 0) {
+                        return (
+                          <span className="font-bold text-emerald-700 font-mono">
+                            +Rs.{diff.toFixed(1)}/kg (+{pct}% above floor)
+                          </span>
+                        );
+                      }
+                      return (
+                        <span className="font-bold text-rose-700 font-mono">
+                          -Rs.{Math.abs(diff).toFixed(1)}/kg (-{pct}% below floor)
+                        </span>
+                      );
+                    }
+                    // For buyer: lower than targetPrice is favorable discount below target
+                    const diff = candidatePrice - targetPrice;
+                    const pct = targetPrice > 0 ? Math.round((Math.abs(diff) / targetPrice) * 100) : 0;
                     if (diff <= 0) {
                       return (
                         <span className="font-bold text-emerald-700 font-mono">
@@ -3532,7 +3603,7 @@ export default function NegotiationRoom() {
                 type="text"
                 value={copilotCommand}
                 onChange={e => setCopilotCommand(e.target.value)}
-                placeholder={isBuyer ? "Give instruction to Buyer Agent..." : "Give instruction to Farmer Agent (e.g. 'Defend floor price', 'Counter at ₹35')..."}
+                placeholder={isBuyer ? "Give instruction to Buyer Agent... (e.g. Target Rs. 48/kg, protect P_max reservation ceiling)" : "Give instruction to Farmer Agent (e.g. 'Defend floor price', 'Counter at ₹35')..."}
                 className={`w-full bg-[#1e293b]/80 border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none ${
                   isBuyer ? 'focus:border-blue-500' : 'focus:border-emerald-500'
                 }`}
