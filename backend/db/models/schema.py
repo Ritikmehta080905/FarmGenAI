@@ -347,3 +347,26 @@ class DBBuyerWorkflowState(Base):
     created_at: Mapped[str] = mapped_column(nullable=True)
     updated_at: Mapped[str] = mapped_column(nullable=True)
 
+
+class DBAgentTestSession(Base):
+    __tablename__ = "agent_test_sessions"
+    session_id: Mapped[str] = mapped_column(primary_key=True)
+    agent_type: Mapped[str] = mapped_column(nullable=False, index=True)
+    test_mode: Mapped[str] = mapped_column(nullable=False, default="custom")
+    scenario_id: Mapped[str] = mapped_column(nullable=True)
+    user_id: Mapped[str] = mapped_column(nullable=True, index=True)
+    user_role: Mapped[str] = mapped_column(nullable=True)
+    input_message: Mapped[str] = mapped_column(nullable=True)
+    input_context: Mapped[dict] = mapped_column(type_=JSON, default=dict)
+    output_decision: Mapped[str] = mapped_column(nullable=True)
+    output_message: Mapped[str] = mapped_column(nullable=True)
+    counter_price: Mapped[float] = mapped_column(nullable=True)
+    model_info: Mapped[dict] = mapped_column(type_=JSON, default=dict)
+    execution_trace: Mapped[list] = mapped_column(type_=JSON, default=list)
+    structured_result: Mapped[dict] = mapped_column(type_=JSON, default=dict)
+    is_success: Mapped[bool] = mapped_column(default=True)
+    error_message: Mapped[str] = mapped_column(nullable=True)
+    latency_ms: Mapped[float] = mapped_column(default=0.0)
+    created_at: Mapped[str] = mapped_column(nullable=True)
+
+

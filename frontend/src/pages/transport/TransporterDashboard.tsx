@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { api } from '@/services/api';
 import { useQuery } from '@tanstack/react-query';
-import { Truck, MapPin, Clock, Plus, CheckCircle, XCircle, ThermometerSnowflake, Fuel } from 'lucide-react';
+import { Truck, MapPin, Clock, Plus, CheckCircle, XCircle, ThermometerSnowflake, Fuel, Terminal } from 'lucide-react';
+import AgentTestingConsole from '@/features/ai/components/AgentTestingConsole';
 import {
   readTransportNegotiationHistory,
   TransportNegotiationHistoryEntry,
@@ -11,6 +12,7 @@ import {
 
 export default function TransporterDashboard() {
   const { user } = useAuth();
+  const [activeTab, setActiveTab] = useState<'fleet' | 'agent-console'>('fleet');
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [negotiationHistory, setNegotiationHistory] = useState<TransportNegotiationHistoryEntry[]>([]);
@@ -129,13 +131,47 @@ export default function TransporterDashboard() {
           <h1 className="text-2xl font-bold text-slate-800">Transporter Dashboard</h1>
           <p className="text-slate-500 mt-1">Manage your fleet and incoming transport bookings.</p>
         </div>
+        {activeTab === 'fleet' && (
+          <button
+            onClick={() => setIsFormOpen(true)}
+            className="flex items-center gap-2 bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-xl text-sm font-semibold transition shadow-sm"
+          >
+            <Plus size={16} /> Add Vehicle
+          </button>
+        )}
+      </div>
+
+      {/* Tab Nav */}
+      <div className="flex bg-white rounded-xl shadow-sm border border-slate-100 p-1 gap-1">
         <button
-          onClick={() => setIsFormOpen(true)}
-          className="flex items-center gap-2 bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-xl text-sm font-semibold transition shadow-sm"
+          onClick={() => setActiveTab('fleet')}
+          className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-sm transition ${
+            activeTab === 'fleet' ? 'bg-amber-600 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-50'
+          }`}
         >
-          <Plus size={16} /> Add Vehicle
+          <Truck size={16} /> Fleet Management
+        </button>
+        <button
+          onClick={() => setActiveTab('agent-console')}
+          className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-sm transition ${
+            activeTab === 'agent-console' ? 'bg-purple-600 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <Terminal size={16} /> Transport AI Agent Testing Console
         </button>
       </div>
+
+      {activeTab === 'agent-console' && (
+        <AgentTestingConsole
+          initialAgent="transport"
+          lockAgent={user?.role !== 'admin'}
+          title="Transport AI Autonomous Agent Testing Console"
+          subtitle="Directly test your autonomous Transport agent with real fleet matching, reefer validation, and freight cost calculation."
+        />
+      )}
+
+      {activeTab === 'fleet' && (
+        <>
 
       {isFormOpen && (
         <div className="bg-white p-6 rounded-2xl shadow-lg border border-amber-200 animate-in fade-in slide-in-from-top-4 duration-300">
@@ -408,6 +444,8 @@ export default function TransporterDashboard() {
           </table>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

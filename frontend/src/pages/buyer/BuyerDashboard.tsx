@@ -36,11 +36,13 @@ import {
   AlertCircle,
   FileText,
   Navigation,
-  Edit2
+  Edit2,
+  Terminal
 } from 'lucide-react';
 import StatCard from '@/components/ui/StatCard';
 import PostRequirementModal from '@/components/forms/PostRequirementModal';
 import TransactionValidationModal from '@/components/negotiation/TransactionValidationModal';
+import AgentTestingConsole from '@/features/ai/components/AgentTestingConsole';
 import { matchCrops } from '@/utils/validation';
 import { CANONICAL_CROPS, MAHARASHTRA_DISTRICT_COORDINATES } from '@/constants/crops';
 
@@ -77,6 +79,7 @@ export default function BuyerDashboard() {
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [hoveredPoint, setHoveredPoint] = useState<any | null>(null);
   const [isPostReqModalOpen, setIsPostReqModalOpen] = useState<boolean>(false);
+  const [activeBuyerTab, setActiveBuyerTab] = useState<'procurement' | 'agent-console'>('procurement');
 
   // Active Listings Table Filter States (Parity with Farmer Dashboard)
   const [listingsSearch, setListingsSearch] = useState<string>('');
@@ -479,8 +482,45 @@ export default function BuyerDashboard() {
         </div>
       </div>
 
-      {/* ── 2. Stat Overview Grid (Parity with Farmer Dashboard) ── */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+      {/* Dashboard Sub-navigation */}
+      <div className="flex bg-white rounded-xl shadow-sm border border-slate-200/80 p-1 gap-1">
+        <button
+          onClick={() => setActiveBuyerTab('procurement')}
+          className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-sm transition ${
+            activeBuyerTab === 'procurement'
+              ? 'bg-blue-600 text-white shadow-sm'
+              : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <ShoppingCart size={16} /> Procurement & Discovery
+        </button>
+        <button
+          onClick={() => setActiveBuyerTab('agent-console')}
+          className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-sm transition ${
+            activeBuyerTab === 'agent-console'
+              ? 'bg-purple-600 text-white shadow-sm'
+              : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <Terminal size={16} /> Buyer AI Agent Testing Console
+        </button>
+      </div>
+
+      {/* TAB: AGENT TESTING CONSOLE */}
+      {activeBuyerTab === 'agent-console' && (
+        <AgentTestingConsole
+          initialAgent="buyer"
+          lockAgent={user?.role !== 'admin'}
+          title="Buyer AI Autonomous Agent Testing Console"
+          subtitle="Directly test your autonomous Buyer negotiation agent with budget optimization, landed logistics costs, and reservation price ceiling clamp."
+        />
+      )}
+
+      {/* TAB: PROCUREMENT & DISCOVERY */}
+      {activeBuyerTab === 'procurement' && (
+        <>
+          {/* ── 2. Stat Overview Grid (Parity with Farmer Dashboard) ── */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         <StatCard 
           icon={<ShoppingCart className="text-emerald-600" />} 
           title="Active Listings" 
@@ -1442,6 +1482,8 @@ export default function BuyerDashboard() {
 
           </div>
         </div>
+      )}
+      </>
       )}
 
       {/* ── 8. Multi-Step Post Procurement Requirement Modal ── */}

@@ -1,14 +1,15 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Brain, Activity, BrainCircuit, LineChart, ArrowLeft, Bot, Cpu } from 'lucide-react';
+import { Brain, Activity, BrainCircuit, LineChart, ArrowLeft, Bot, Cpu, Terminal } from 'lucide-react';
 import SystemTelemetry from '@/features/ai/components/SystemTelemetry';
 import RLDashboard from '@/features/ai/components/RLDashboard';
 import ReflectionPanel from '@/features/ai/components/ReflectionPanel';
 import AgentMonitor from '@/features/ai/components/AgentMonitor';
 import LLMMonitor from '@/features/ai/components/LLMMonitor';
+import AgentTestingConsole from '@/features/ai/components/AgentTestingConsole';
 
 export default function AIOperationsCenter() {
-  const [activeTab, setActiveTab] = useState('telemetry');
+  const [activeTab, setActiveTab] = useState('testing-console');
 
   return (
     <div className="max-w-7xl mx-auto space-y-6 animate-in fade-in duration-500 pb-12">
@@ -28,6 +29,14 @@ export default function AIOperationsCenter() {
 
       {/* Tabs */}
       <div className="flex bg-white rounded-xl shadow-sm border border-slate-100 p-1 overflow-x-auto whitespace-nowrap">
+        <button 
+          onClick={() => setActiveTab('testing-console')}
+          className={`flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-lg font-bold text-sm transition ${
+            activeTab === 'testing-console' ? 'bg-purple-600 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <Terminal size={18} /> Agent Testing Console
+        </button>
         <button 
           onClick={() => setActiveTab('telemetry')}
           className={`flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-lg font-bold text-sm transition ${
@@ -72,6 +81,12 @@ export default function AIOperationsCenter() {
 
       {/* Tab Content Area */}
       <div className="mt-6">
+        {activeTab === 'testing-console' && (
+          <AgentTestingConsole 
+            title="Multi-Agent Operations & Simulation Console" 
+            subtitle="Send direct prompts to any of the 5 live backend agents or execute a turnkey 5-stage orchestration pipeline."
+          />
+        )}
         {activeTab === 'telemetry' && <SystemTelemetry />}
         {activeTab === 'agents' && <AgentMonitor />}
         {activeTab === 'llms' && <LLMMonitor />}

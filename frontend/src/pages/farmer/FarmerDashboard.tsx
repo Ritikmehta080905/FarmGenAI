@@ -4,12 +4,13 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useWebSocket } from '@/hooks/useWebSocket';
 import { api } from '@/services/api';
 import { API_CONFIG } from '@/config/api';
-import { Leaf, TrendingUp, AlertCircle, Clock, Plus, MapPin, Navigation, TrendingDown, Minus, Truck, Edit2, Trash2, Tag, FileText } from 'lucide-react';
+import { Leaf, TrendingUp, AlertCircle, Clock, Plus, MapPin, Navigation, TrendingDown, Minus, Truck, Edit2, Trash2, Tag, FileText, Terminal } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import StatCard from '@/components/ui/StatCard';
 import CreateListingForm from '@/components/forms/CreateListingForm';
 import EditListingModal from '@/components/forms/EditListingModal';
 import TransactionValidationModal from '@/components/negotiation/TransactionValidationModal';
+import AgentTestingConsole from '@/features/ai/components/AgentTestingConsole';
 import { CANONICAL_CROPS, MAHARASHTRA_DISTRICT_COORDINATES } from '@/constants/crops';
 
 interface MandiResult {
@@ -51,6 +52,7 @@ export default function FarmerDashboard() {
   const [locationStatus, setLocationStatus] = useState<'idle' | 'locating' | 'found' | 'error'>('idle');
   const [isContractModalOpen, setIsContractModalOpen] = useState(false);
   const [contractModalDeal, setContractModalDeal] = useState<any>(null);
+  const [activeDashboardTab, setActiveDashboardTab] = useState<'overview' | 'agent-console'>('overview');
 
   const [listingsFilterCrop, setListingsFilterCrop] = useState('');
   const [listingsSearch, setListingsSearch] = useState('');
@@ -181,8 +183,45 @@ export default function FarmerDashboard() {
         </div>
       </div>
 
-      {/* Stats Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+      {/* Dashboard Sub-navigation */}
+      <div className="flex bg-white rounded-xl shadow-sm border border-slate-100 p-1 gap-1">
+        <button
+          onClick={() => setActiveDashboardTab('overview')}
+          className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-sm transition ${
+            activeDashboardTab === 'overview'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <Leaf size={16} /> Market & Listings
+        </button>
+        <button
+          onClick={() => setActiveDashboardTab('agent-console')}
+          className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg font-bold text-sm transition ${
+            activeDashboardTab === 'agent-console'
+              ? 'bg-purple-600 text-white shadow-sm'
+              : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <Terminal size={16} /> Farmer AI Agent Testing Console
+        </button>
+      </div>
+
+      {/* TAB: AGENT TESTING CONSOLE */}
+      {activeDashboardTab === 'agent-console' && (
+        <AgentTestingConsole
+          initialAgent="farmer"
+          lockAgent={user?.role !== 'admin'}
+          title="Farmer AI Autonomous Agent Testing Console"
+          subtitle="Directly test your autonomous Farmer negotiation agent with real RAG market realization, MSP floor protection, and spoilage urgency."
+        />
+      )}
+
+      {/* TAB: OVERVIEW & LISTINGS */}
+      {activeDashboardTab === 'overview' && (
+        <>
+          {/* Stats Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <StatCard icon={<Leaf />} title="Active Listings" value={listings?.length || 0} trend="+1 this week" color="emerald" />
         <StatCard 
           icon={<TrendingUp />} 
@@ -709,6 +748,8 @@ export default function FarmerDashboard() {
         </div>
 
       </div>
+      </>
+      )}
 
       <CreateListingForm
         isOpen={isFormOpen}

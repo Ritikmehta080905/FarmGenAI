@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { ShieldAlert, Users, Activity, TrendingUp, Cpu, Server, ClipboardList } from 'lucide-react';
+import { ShieldAlert, Users, Activity, TrendingUp, Cpu, Server, ClipboardList, Terminal } from 'lucide-react';
 import StatCard from '@/components/ui/StatCard';
 import ChartCard from '@/components/ui/ChartCard';
 import PriceChart from '@/features/negotiation/components/PriceChart';
 import UserManagement from '@/features/admin/components/UserManagement';
 import AuditLogs from '@/features/admin/components/AuditLogs';
+import AgentTestingConsole from '@/features/ai/components/AgentTestingConsole';
 
 // Mock Data for Overview Tab
 const userGrowthData = [
@@ -46,6 +47,14 @@ export default function AdminDashboard() {
           }`}
         >
           <Activity size={18} /> Platform Overview
+        </button>
+        <button 
+          onClick={() => setActiveTab('testing-console')}
+          className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-lg font-bold text-sm transition ${
+            activeTab === 'testing-console' ? 'bg-purple-600 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-50'
+          }`}
+        >
+          <Terminal size={18} /> Agent Testing Console
         </button>
         <button 
           onClick={() => setActiveTab('users')}
@@ -104,10 +113,18 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {/* TAB 2: USER MANAGEMENT */}
+        {/* TAB 2: AGENT TESTING CONSOLE */}
+        {activeTab === 'testing-console' && (
+          <AgentTestingConsole 
+            title="Administrator Agent Testing Console"
+            subtitle="Full root access: Test all five canonical agents (Farmer, Buyer, Transport, Warehouse, Processor) and the Shared Multi-Agent Orchestrator with real backend execution traces."
+          />
+        )}
+
+        {/* TAB 3: USER MANAGEMENT */}
         {activeTab === 'users' && <UserManagement />}
 
-        {/* TAB 3: AUDIT LOGS */}
+        {/* TAB 4: AUDIT LOGS */}
         {activeTab === 'audit' && <AuditLogs />}
 
       </div>
