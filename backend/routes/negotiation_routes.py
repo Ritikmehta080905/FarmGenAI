@@ -143,6 +143,7 @@ async def get_negotiation_status(negotiation_id: str, current_user: dict = Depen
 
 
 import hashlib
+import math
 from datetime import datetime, timezone
 
 
@@ -170,6 +171,11 @@ async def accept_deal(negotiation_id: str, payload: dict = None, current_user: d
                     "data": existing_txn,
                     "contract": existing_txn,
                 }
+        existing_status = str(status_data.get("status") or "").upper()
+        if existing_status in ("DEAL", "COMPLETED"):
+            raise HTTPException(status_code=409, detail="Negotiation is already finalized.")
+        if existing_status in ("FAILED", "CANCELLED", "REJECTED"):
+            raise HTTPException(status_code=409, detail=f"Cannot accept a negotiation in status '{existing_status}'.")
         p_price = (payload.get("price") or payload.get("final_price") or payload.get("agreed_price") or payload.get("counter_price")) if isinstance(payload, dict) else None
         final_p_raw = p_price or status_data.get("final_price") or status_data.get("target_price") or status_data.get("price") or status_data.get("min_price") or 50.0
         p_qty = (payload.get("quantity") or payload.get("procurement_volume")) if isinstance(payload, dict) else None
@@ -190,16 +196,16 @@ async def accept_deal(negotiation_id: str, payload: dict = None, current_user: d
                 detail="Invalid entry details: Deal price and procurement volume must be valid numeric numbers."
             )
 
-        if qty <= 0:
+        if not math.isfinite(qty) or qty <= 0:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid entry volume ({qty} kg): Quantity must be strictly positive (greater than 0 kg)."
+                detail=f"Invalid entry volume ({qty} kg): Quantity must be a finite number strictly greater than 0 kg."
             )
 
-        if final_p <= 0:
+        if not math.isfinite(final_p) or final_p <= 0:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid entry price (₹{final_p}/kg): Settlement price must be strictly greater than zero."
+                detail=f"Invalid entry price (₹{final_p}/kg): Settlement price must be a finite number strictly greater than zero."
             )
 
         # 2. Statutory Benchmark & Ceiling/Floor Guardrails
@@ -471,6 +477,9 @@ async def get_deal_transaction(negotiation_id: str, current_user: dict = Depends
 async def reject_deal(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     try:
         status_data = await _authorize_negotiation_access(negotiation_id, current_user)
+        existing_status = str(status_data.get("status") or "").upper()
+        if existing_status in ("DEAL", "COMPLETED"):
+            raise HTTPException(status_code=409, detail="Cannot reject a finalized deal.")
         await Database.update_negotiation_async(negotiation_id, {"status": "FAILED"})
         req_id = status_data.get("requirement_id")
         if req_id:
@@ -549,25 +558,34 @@ async def copilot_action(negotiation_id: str, payload: dict = None, current_user
 async def process_payment_and_escrow(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
         status_data = await _authorize_negotiation_access(negotiation_id, current_user)
+        current_status = str(status_data.get("status") or "").upper()
+        if current_status not in ("DEAL", "COMPLETED"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Payment unavailable: negotiation is in status '{current_status}', not finalized.",
+            )
         clean_id = str(negotiation_id).replace("neg_", "").upper()
-        p = float(status_data.get("final_price") or status_data.get("price") or 50.0)
-        q = float(status_data.get("quantity") or 1000.0)
+        p = float(status_data.get("final_price") or status_data.get("price") or 0)
+        q = float(status_data.get("quantity") or 0)
+        if not math.isfinite(p) or p <= 0 or not math.isfinite(q) or q <= 0:
+            raise HTTPException(status_code=400, detail="Invalid finalized price or quantity for payment.")
         tot = round(p * q, 2)
         cess = round(tot * 0.01, 2)
         net = round(tot - cess, 2)
         
         return {
             "success": True,
+            "simulated": True,
             "negotiation_id": negotiation_id,
-            "transaction_id": f"TXN-MH-2026-{clean_id}",
+            "transaction_id": status_data.get("transaction_id") or f"TXN-MH-2026-{clean_id}",
             "escrow_account": f"ESC-MH-2026-{clean_id}",
             "upi_reference": f"UPI-MH-2026-{clean_id}",
-            "payment_gateway": "Maharashtra APMC Electronic Escrow & NPCI UPI Simulator",
-            "payment_status": "ESCROW_SETTLED",
+            "payment_gateway": "Maharashtra APMC Electronic Escrow & NPCI UPI Simulator (NOT LIVE)",
+            "payment_status": "SIMULATED_ESCROW_SETTLED",
             "gross_amount": tot,
             "apmc_cess_deducted": cess,
             "farmer_payout_amount": net,
-            "payout_status": "DISBURSED_TO_FARMER_ACCOUNT",
+            "payout_status": "SIMULATED_DISBURSEMENT_PENDING",
             "settlement_timestamp": datetime.now(timezone.utc).isoformat()
         }
     except HTTPException:

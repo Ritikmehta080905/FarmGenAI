@@ -28,6 +28,8 @@ services:
       - JWT_ALGORITHM=${JWT_ALGORITHM:-HS256}
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
       - ENVIRONMENT=${ENVIRONMENT:-production}
+      - ALLOW_DEMO_AUTH=${ALLOW_DEMO_AUTH:-false}
+      - ALLOW_MOCK_AUTH=${ALLOW_MOCK_AUTH:-false}
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-all-MiniLM-L6-v2}
     volumes:
       - ./backend:/app/backend
@@ -84,6 +86,9 @@ services:
       - DATA_GOV_IN_API_KEY=${DATA_GOV_IN_API_KEY:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
       - JWT_ALGORITHM=${JWT_ALGORITHM:-HS256}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - ALLOW_DEMO_AUTH=${ALLOW_DEMO_AUTH:-false}
+      - ALLOW_MOCK_AUTH=${ALLOW_MOCK_AUTH:-false}
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-all-MiniLM-L6-v2}
     volumes:
       - ./backend:/app/backend

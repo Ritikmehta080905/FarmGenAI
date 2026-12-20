@@ -15,6 +15,27 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 _REVOKED_REFRESH_JTIS: set[str] = set()
 
+DEMO_ACCOUNT_EMAILS = frozenset({
+    "buyer@agrinegotiator.com",
+    "farmer@agrinegotiator.com",
+    "transport@agrinegotiator.com",
+    "warehouse@agrinegotiator.com",
+    "processor@agrinegotiator.com",
+    "admin@agrinegotiator.com",
+})
+
+
+def is_production_env() -> bool:
+    return os.getenv("ENVIRONMENT", getattr(settings, "ENVIRONMENT", "development")).strip().lower() == "production"
+
+
+def is_demo_auth_enabled() -> bool:
+    """Allow demo sign-in in non-production environments, or only if explicitly opted in."""
+    allow_flag = os.getenv("ALLOW_DEMO_AUTH", str(getattr(settings, "ALLOW_DEMO_AUTH", False))).strip().lower() in {"1", "true", "yes"}
+    if allow_flag:
+        return True
+    return not is_production_env()
+
 # Setup Bearer security scheme
 security_bearer = HTTPBearer()
 security_bearer_optional = HTTPBearer(auto_error=False)
@@ -146,8 +167,12 @@ async def verify_token(token: str) -> Optional[dict]:
     """Parse and validate JWT access token signature and expiration."""
     try:
         if token == "mock_token":
-            # Guarded mock token allowed only when ALLOW_MOCK_AUTH is explicitly set in environment
-            if os.getenv("ALLOW_MOCK_AUTH", "false").lower() == "true":
+            # Strictly forbid mock tokens in production regardless of flags
+            if is_production_env():
+                return None
+            # Guarded mock token allowed only when ALLOW_MOCK_AUTH is explicitly set in non-production
+            allow_mock = os.getenv("ALLOW_MOCK_AUTH", str(getattr(settings, "ALLOW_MOCK_AUTH", False))).strip().lower() in {"1", "true", "yes"}
+            if allow_mock:
                 return {"sub": "U_0000", "role": "buyer", "email": "demo@farmgenai.com"}
             return None
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])

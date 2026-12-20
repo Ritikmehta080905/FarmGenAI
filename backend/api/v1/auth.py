@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 from fastapi import APIRouter, Body, Cookie, Depends, HTTPException, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -13,6 +14,8 @@ from backend.core.security import (
     get_current_user,
     revoke_refresh_jti,
     is_refresh_jti_revoked,
+    DEMO_ACCOUNT_EMAILS,
+    is_demo_auth_enabled,
 )
 from backend.schemas.auth_model import SignupRequest, LoginRequest
 from pydantic import BaseModel
@@ -78,8 +81,23 @@ async def register(request: SignupRequest, response: Response, db: AsyncSession 
     }
 
 
+@router.get("/config")
+async def auth_config():
+    return {
+        "demo_auth_enabled": is_demo_auth_enabled(),
+        "environment": os.getenv("ENVIRONMENT", "development"),
+    }
+
+
 @router.post("/login", response_model=TokenResponse)
 async def login(request: LoginRequest, response: Response, db: AsyncSession = Depends(get_db)):
+    email_norm = (request.email or "").strip().lower()
+    if email_norm in DEMO_ACCOUNT_EMAILS and not is_demo_auth_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Demo sign-in accounts are disabled in production. Use a registered account or set ALLOW_DEMO_AUTH=true for non-production testing.",
+        )
+
     repo = UserRepository(db)
     user = await repo.get_by_email(request.email)
 
