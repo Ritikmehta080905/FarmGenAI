@@ -132,12 +132,13 @@ async def run_processor_workflow(input_request: Dict[str, Any]) -> Dict[str, Any
         if is_crop_match and within_capacity:
             viable_candidates.append(cand_info)
 
-    # 2. Quality Constraints Validation
+    # 2. Quality Constraints Validation (2-tier parity with ProcessorValidator: +3.0% grace w/ drying surcharge)
     max_allowed_moisture = MAX_MOISTURE_CEILINGS.get(crop_lower, 14.0)
-    if moisture_val is not None and moisture_val > max_allowed_moisture:
+    drying_surcharge_per_kg = 0.0
+    if moisture_val is not None and moisture_val > (max_allowed_moisture + 3.0):
         err_msg = (
             f"Moisture content {moisture_val}% exceeds allowable processing ceiling "
-            f"of {max_allowed_moisture}% for {crop}. Risk of fermentation/clogging."
+            f"of {max_allowed_moisture}% for {crop} by >3.0%. Risk of fermentation/clogging."
         )
         logger.warning(f"[PROCESSOR_AGENT] {err_msg}")
         completed_at = datetime.now(timezone.utc).isoformat()
@@ -167,6 +168,13 @@ async def run_processor_workflow(input_request: Dict[str, Any]) -> Dict[str, Any
             "retryable": False,
             "result": {"error": err_msg}
         }
+    elif moisture_val is not None and moisture_val > max_allowed_moisture:
+        excess_pct = round(moisture_val - max_allowed_moisture, 1)
+        drying_surcharge_per_kg = round(excess_pct * 0.40, 2)
+        warnings.append(
+            f"Moisture ({moisture_val}%) exceeds standard ceiling ({max_allowed_moisture}%). "
+            f"Applied conditioning surcharge of ₹{drying_surcharge_per_kg:.2f}/kg (₹0.40/kg/% excess)."
+        )
 
     # 3. Infeasibility Check
     if not viable_candidates:
@@ -209,7 +217,7 @@ async def run_processor_workflow(input_request: Dict[str, Any]) -> Dict[str, Any
     selected = viable_candidates[0]
 
     # 5. Conversion Economics & Yield
-    conv_rate = selected["conversion_cost_per_kg"]
+    conv_rate = round(selected["conversion_cost_per_kg"] + drying_surcharge_per_kg, 2)
     total_processing_cost = round(conv_rate * qty_kg, 2)
     yield_info = OUTPUT_YIELD_MAP.get(crop_lower, {
         "primary": selected["output_product"],

@@ -147,19 +147,34 @@ class TestProcessorBiddingLLM:
     def test_processor_prompt_returns_bid_price(self):
         from backend.agents.prompts import PROCESSOR_PROMPT
         prompt = PROCESSOR_PROMPT.format(
-            processor_name="FoodProcessor_1", crop="Tomato",
-            quantity=500, location="Pune", market_price=22.0
+            processor_name="FoodProcessor_1",
+            location="Pune",
+            crop="Soybean",
+            quantity=500,
+            quality_grade="Grade A",
+            moisture=11.0,
+            moisture_ceiling=12.0,
+            primary_output="Soybean Meal & Oil",
+            expected_yield_pct=18.0,
+            estimated_primary_yield_kg=90.0,
+            byproduct="Soy Husk",
+            processing_tariff_per_kg=2.5,
+            total_fee=1250.0,
+            rag_context="Standard soybean milling compliance <= 12% moisture.",
+            history="Initial agro-processing inquiry.",
+            user_query="Requesting milling quote for 500kg Soybean.",
+            round=1,
         )
-        raw = LLM_CLIENT.generate(prompt, max_tokens=100)
+        raw = LLM_CLIENT.generate(prompt, max_tokens=150)
         print(f"  Processor raw: {raw[:150] if raw else None}")
         if not raw:
             pytest.skip("LLM unavailable")
         parsed = extract_json(raw)
         if parsed is None:
             pytest.skip("LLM did not return valid JSON")
-        assert "bid_price" in parsed
-        assert isinstance(parsed["bid_price"], (int, float))
-        assert parsed["bid_price"] > 0
+        fee_val = parsed.get("fee_per_kg", parsed.get("processing_fee", parsed.get("bid_price")))
+        assert isinstance(fee_val, (int, float))
+        assert fee_val > 0
 
 
 class TestLLMIntelligenceEvaluation:

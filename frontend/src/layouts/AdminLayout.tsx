@@ -17,16 +17,12 @@ export default function AdminLayout() {
   
   
   const navItems = [
-      { to: '/dashboard/admin', label: 'Admin Overview', icon: LayoutDashboard },
-      { to: '/dashboard/farmer', label: 'Farmer Agent', icon: Sprout },
-      { to: '/dashboard/buyer', label: 'Buyer Agent', icon: Handshake },
-      { to: '/dashboard/transport', label: 'Transport Agent', icon: Truck },
-      { to: '/dashboard/warehouse', label: 'Warehouse Agent', icon: Warehouse },
-      { to: '/dashboard/processor', label: 'Processor Agent', icon: Factory },
-      { to: '/dashboard/ai-ops', label: 'AI Operations', icon: Cpu },
-      { to: '/dashboard/settings', label: 'Settings', icon: Settings },
-      { to: '/analytics', label: 'Analytics', icon: BarChart3 },
-    ];
+    { to: '/dashboard/admin', label: 'Admin Overview', icon: LayoutDashboard },
+    { to: '/dashboard/ai-ops', label: 'AI Operations & Agents', icon: Cpu },
+    { to: '/analytics', label: 'Market Analytics', icon: BarChart3 },
+    { to: '/transactions', label: 'Audit Transactions', icon: Receipt },
+    { to: '/dashboard/settings', label: 'System Settings', icon: Settings },
+  ];
   const roleLabel = 'AdminConsole';
   const roleBadgeColor = 'bg-slate-600';
 

@@ -11,11 +11,12 @@ Demo Server: https://router.project-osrm.org
 import logging
 import requests
 from typing import Dict, Any
+from config.settings import settings
 from backend.services.weather_service import CITY_COORDINATES
 
 logger = logging.getLogger("MapsService")
 
-OSRM_BASE_URL = "https://router.project-osrm.org"
+OSRM_BASE_URL = getattr(settings, "OSRM_BASE_URL", "https://router.project-osrm.org").rstrip("/")
 
 
 def get_coordinates(city_name: str) -> Dict[str, float]:
@@ -69,7 +70,8 @@ def get_route_distance_and_duration(origin: str, destination: str) -> Dict[str, 
 
     # Format: lon1,lat1;lon2,lat2
     coordinates_str = f"{orig_coords['lon']},{orig_coords['lat']};{dest_coords['lon']},{dest_coords['lat']}"
-    url = f"{OSRM_BASE_URL}/route/v1/driving/{coordinates_str}?overview=false&steps=true"
+    osrm_base = getattr(settings, "OSRM_BASE_URL", OSRM_BASE_URL).rstrip("/")
+    url = f"{osrm_base}/route/v1/driving/{coordinates_str}?overview=false&steps=true"
 
     try:
         response = requests.get(url, timeout=3)

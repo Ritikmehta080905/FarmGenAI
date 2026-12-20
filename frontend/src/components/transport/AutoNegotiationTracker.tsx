@@ -54,7 +54,7 @@ const AutoNegotiationTracker: React.FC<AutoNegotiationTrackerProps> = ({
   useEffect(() => {
     if (!lastMessage || typeof lastMessage !== 'object') return;
     const evt = lastMessage as any;
-    const msgType = evt.event_type || evt.event;
+    const msgType = evt.type || evt.event_type || evt.event;
 
     if (evt.message) {
       setAiLogs(prev => [...prev, evt.message]);
@@ -70,14 +70,14 @@ const AutoNegotiationTracker: React.FC<AutoNegotiationTrackerProps> = ({
       setAiLogs(prev => [...prev, 'Live Event: Received counter-offer from candidate fleet.']);
     } else if (msgType === 'TRANSPORT_SELECTED') {
       setAiLogs(prev => [...prev, 'Live Event: Optimal transporter selected. Finalizing booking...']);
-      if (evt.payload?.vehicle_id) {
-        setSelectedWinnerId(evt.payload.vehicle_id);
+      if (evt.payload?.vehicle_id || evt.vehicle_id) {
+        setSelectedWinnerId(evt.payload?.vehicle_id || evt.vehicle_id);
       }
     } else if (msgType === 'TRANSPORT_COMPLETED') {
       setCompleted(true);
       setAiLogs(prev => [...prev, 'Live Event: Booking confirmed! Deal finalized.']);
-      if (evt.payload?.vehicle_id) {
-        setSelectedWinnerId(evt.payload.vehicle_id);
+      if (evt.payload?.vehicle_id || evt.vehicle_id) {
+        setSelectedWinnerId(evt.payload?.vehicle_id || evt.vehicle_id);
       }
     }
   }, [lastMessage]);

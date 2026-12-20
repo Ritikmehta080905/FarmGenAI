@@ -157,10 +157,19 @@ async def test_01_compiled_langgraph_ainvoke_execution():
         "estimated_arrival_iso": "2026-10-02T14:00:00Z"
     }
 
-    with patch("backend.agents.graph_orchestrator.llm_client.generate", side_effect=mock_llm_generate), \
-         patch("llm.llm_client.client.generate", side_effect=mock_llm_generate), \
-         patch("backend.agents.transport_agent.graph.run_transport_workflow", return_value={"status": "CONFIRMED", "final_transport_plan": mock_transport_plan}):
-        
+    import contextlib
+    import agents.buyer_agent as _buyer_agent_mod
+    import backend.agents.graph_orchestrator as _orch_mod
+    import llm.llm_client as _llm_mod
+
+    with contextlib.ExitStack() as stack:
+        if getattr(_orch_mod, "llm_client", None) is not None:
+            stack.enter_context(patch("backend.agents.graph_orchestrator.llm_client.generate", side_effect=mock_llm_generate))
+        if getattr(_llm_mod, "client", None) is not None:
+            stack.enter_context(patch("llm.llm_client.client.generate", side_effect=mock_llm_generate))
+        if getattr(_buyer_agent_mod, "llm_client", None) is not None:
+            stack.enter_context(patch("agents.buyer_agent.llm_client.generate", side_effect=mock_llm_generate))
+        stack.enter_context(patch("backend.agents.transport_agent.graph.run_transport_workflow", return_value={"status": "CONFIRMED", "final_transport_plan": mock_transport_plan}))
         final_state = await graph_orchestrator.ainvoke(initial_state)
 
     assert final_state is not None
@@ -619,7 +628,7 @@ def test_15_causal_xgboost_isolation_and_sugarcane_units():
     sugarcane_bench = STATUTORY_BENCHMARKS["Sugarcane"]
     assert sugarcane_bench["unit"] == "per_quintal"
     normalized_sugarcane_per_kg = sugarcane_bench["benchmark"] / 100.0
-    assert normalized_sugarcane_per_kg == 3.15, "Sugarcane benchmark must normalize to Rs 3.15/kg"
+    assert normalized_sugarcane_per_kg == 3.40, "Sugarcane benchmark must normalize to Rs 3.40/kg"
     
     forecast_high = {"forecast_price": 25.0, "summary": "Price surge expected"}
     forecast_low = {"forecast_price": 18.0, "summary": "Price drop expected"}

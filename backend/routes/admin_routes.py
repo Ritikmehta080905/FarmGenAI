@@ -17,7 +17,7 @@ router = APIRouter(tags=["Admin"])
 
 async def _require_admin(current_user: dict):
     """Dependency: ensures caller is an admin user."""
-    role = current_user.get("role", "")
+    role = str(current_user.get("role", "")).lower()
     if role != "admin":
         raise HTTPException(status_code=403, detail="Admin access required.")
     return current_user
@@ -57,7 +57,7 @@ async def admin_verify_user(
     current_user: dict = Depends(get_current_user),
 ):
     """Verify or revoke a user. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     user = await UserRepository.get_by_id(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -65,7 +65,8 @@ async def admin_verify_user(
     user["verified"] = verified
     user["verification_status"] = "VERIFIED" if verified else "REJECTED"
     await UserRepository.upsert(user)
-    logger.info(f"Admin {current_user['sub']} set verified={verified} for user {user_id}")
+    admin_id = current_user.get("sub") or current_user.get("user_id", "admin")
+    logger.info(f"Admin {admin_id} set verified={verified} for user {user_id}")
     return {"success": True, "user_id": user_id, "verified": verified}
 
 
@@ -76,7 +77,7 @@ async def admin_set_role(
     current_user: dict = Depends(get_current_user),
 ):
     """Change a user's role. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     valid_roles = {"farmer", "buyer", "warehouse", "transporter", "processor", "admin"}
     if role not in valid_roles:
         raise HTTPException(status_code=400, detail=f"Invalid role. Must be one of: {valid_roles}")
@@ -88,14 +89,15 @@ async def admin_set_role(
     old_role = user.get("role")
     user["role"] = role
     await UserRepository.upsert(user)
-    logger.info(f"Admin {current_user['sub']} changed role for {user_id}: {old_role} → {role}")
+    admin_id = current_user.get("sub") or current_user.get("user_id", "admin")
+    logger.info(f"Admin {admin_id} changed role for {user_id}: {old_role} → {role}")
     return {"success": True, "user_id": user_id, "old_role": old_role, "new_role": role}
 
 
 @router.delete("/users/{user_id}")
 async def admin_delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
     """Soft-delete a user account. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     user = await UserRepository.get_by_id(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -103,7 +105,8 @@ async def admin_delete_user(user_id: str, current_user: dict = Depends(get_curre
     user["active"] = False
     user["verification_status"] = "DEACTIVATED"
     await UserRepository.upsert(user)
-    logger.info(f"Admin {current_user['sub']} deactivated user {user_id}")
+    admin_id = current_user.get("sub") or current_user.get("user_id", "admin")
+    logger.info(f"Admin {admin_id} deactivated user {user_id}")
     return {"success": True, "user_id": user_id, "status": "deactivated"}
 
 
@@ -115,7 +118,7 @@ async def list_all_negotiations(
     current_user: dict = Depends(get_current_user),
 ):
     """List all negotiations across all users. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     negs = list(Database.negotiations.values())
     if status:
         negs = [n for n in negs if str(n.get("status", "")).upper() == status.upper()]
@@ -129,7 +132,7 @@ async def admin_cancel_negotiation(
     current_user: dict = Depends(get_current_user),
 ):
     """Force-cancel a negotiation. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     neg = await Database.get_negotiation_async(negotiation_id)
     if not neg:
         raise HTTPException(status_code=404, detail="Negotiation not found")
@@ -137,7 +140,8 @@ async def admin_cancel_negotiation(
     neg["status"] = "CANCELLED"
     neg["admin_note"] = reason
     await Database.update_negotiation_async(negotiation_id, neg)
-    logger.info(f"Admin {current_user['sub']} cancelled negotiation {negotiation_id}")
+    admin_id = current_user.get("sub") or current_user.get("user_id", "admin")
+    logger.info(f"Admin {admin_id} cancelled negotiation {negotiation_id}")
     return {"success": True, "negotiation_id": negotiation_id, "status": "CANCELLED"}
 
 
@@ -149,7 +153,7 @@ async def get_audit_logs(
     current_user: dict = Depends(get_current_user),
 ):
     """Return platform-wide audit log. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     all_history = await Database.get_history_async("all")
     return {
         "success": True,
@@ -163,7 +167,7 @@ async def get_audit_logs(
 @router.get("/platform-stats")
 async def admin_platform_stats(current_user: dict = Depends(get_current_user)):
     """High-level platform statistics. Admin only."""
-    _require_admin(current_user)
+    await _require_admin(current_user)
     total_users = len(Database.users)
     total_negs = len(Database.negotiations)
     deals = sum(1 for n in Database.negotiations.values() if n.get("status") == "DEAL")

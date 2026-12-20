@@ -22,18 +22,19 @@ AgriNegotiator is a state-of-the-art, AI-powered multi-agent agricultural negoti
 - **Axios** (API Client)
 - **Native WebSockets** (Real-time updates)
 
-### Backend
-- **FastAPI** (Python 3.11, Dependency Injection pattern)
-- **LangGraph & LangChain** (AI Agent State Machine)
-- **ChromaDB** (Vector Database for RAG)
-- **Ollama** (Local Qwen3/Llama3.1) with **Gemini API** Fallback support
+- **Backend**
+  - **FastAPI** (Python 3.10, Dependency Injection pattern, Prometheus `/metrics`)
+  - **LangGraph & LangChain** (Durable `AsyncPostgresSaver` HITL state machine + Redis Streams worker)
+  - **ChromaDB** (6 canonical vector collections for RAG)
+  - **Ollama** (Local `qwen2.5:0.5b` default) with **Gemini API** & **Groq** Fallback support
 
 ### Data Layer
-- **PostgreSQL** (Primary Relational Database via SQLAlchemy + asyncpg)
-- **Redis** (WebSocket Pub/Sub & Caching)
+- **PostgreSQL 16** (Primary Relational Database via SQLAlchemy + `asyncpg` + Alembic + `AsyncPostgresSaver`)
+- **Redis 7** (Streams queue `agri:negotiation:jobs` with `XAUTOCLAIM` recovery + `agri:negotiation:dlq` + Pub/Sub `agri:telemetry:updates`)
 
-### DevOps
-- **Docker** & **Docker Compose**
+### DevOps & Observability
+- **Docker** & **Docker Compose** (9-service stack including `agent-worker`, `prometheus`, `grafana`)
+- **Prometheus & Grafana** (Provisioned datasource & overview dashboard at `:9090` / `:3001`)
 - **GitHub Actions** (CI/CD Pipeline)
 
 ---
@@ -42,14 +43,19 @@ AgriNegotiator is a state-of-the-art, AI-powered multi-agent agricultural negoti
 
 ```
 ├── backend/
-│   ├── agents/          # LangGraph Nodes & Orchestrator
-│   ├── controllers/     # API Route Handlers
+│   ├── agents/          # LangGraph Workflows (master_graph, graph_orchestrator, buyer_graph, transport_agent, warehouse_agent, processor_agent)
+│   ├── api/v1/          # Auth & P2P API Endpoints
+│   ├── core/            # Security, HMAC Signing, Redis, Prometheus Metrics, Constants
 │   ├── dataset/         # CSVs & Knowledge Base (Mandi Prices, Schemes)
-│   ├── db/              # SQLAlchemy Models & Schema
-│   ├── repositories/    # Database DI Repositories
-│   └── services/        # RAG Service, External APIs (OpenMeteo, Agmarknet)
-├── frontend/            # React + TypeScript Web Application
-├── scripts/             # Data Seeders & E2E CI/CD Integration Tests
+│   ├── db/              # SQLAlchemy Models, Async Session, Alembic Migrations
+│   ├── repositories/    # Database Repositories
+│   ├── routes/          # FastAPI Route Handlers
+│   ├── services/        # RAG Service, Buyer/Negotiation Orchestrators, External APIs
+│   └── workers/         # Redis Streams Consumer Worker (agent_worker.py)
+├── frontend/            # React 18 + TypeScript Web Application (Vite + Nginx)
+├── monitoring/          # Grafana Provisioning & Overview Dashboard JSON
+├── scripts/             # Data Seeders & Ingestion Scripts
+├── tests/               # Pytest Unit, Security, Durability & Integration Suites
 └── .github/workflows/   # Automated CI Pipeline Configurations
 ```
 
@@ -77,18 +83,20 @@ DATA_GOV_IN_API_KEY=your_agmarknet_key_here
 The easiest way to boot the entire stack (PostgreSQL, Redis, ChromaDB, FastAPI Backend, and React Frontend) is via Docker Compose:
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 ```
 - **Frontend Dashboard:** `http://localhost:8080`
 - **Backend API Docs (Swagger):** `http://localhost:8000/docs`
+- **Prometheus & Grafana:** `http://localhost:9090` / `http://localhost:3001`
 
-### 3. Seeding the Database & Vector Store
-Once the containers are running, you must seed the historical negotiations, fake users, and live market intelligence into PostgreSQL and ChromaDB:
+### 3. Seeding & Testing
+Once containers are running, execute migrations/seeding or run verification suites inside `farmgenai-backend` and `frontend/`:
 ```bash
-docker compose exec backend python scripts/seed_database.py
+docker exec -e TESTING=1 farmgenai-backend pytest -q --tb=short
+cd frontend && ./node_modules/.bin/tsc.cmd --noEmit && npm run build
 ```
 
 ---
 
 ## 🧪 CI/CD & Testing
-AgriNegotiator utilizes **GitHub Actions** for continuous integration. On every push to `main`, the platform spins up the backend and executes the rigorous end-to-end simulation test located in `scripts/full_e2e_test.py`. This verifies all 7 agents, LangGraph nodes, database dependencies, and AI mathematical bounding rules.
+Automated regression suites under `tests/` and `backend/tests/` cover RBAC & contract signing security, worker `XAUTOCLAIM`/DLQ durability, PostgreSQL `AsyncPostgresSaver` HITL checkpoints, 8-factor matching, moisture/cold-chain business rules, RAG collection alignment, and Prometheus metrics.

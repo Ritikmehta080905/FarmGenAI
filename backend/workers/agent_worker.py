@@ -36,9 +36,12 @@ logging.basicConfig(
 logger = logging.getLogger("AgentWorker")
 
 STREAM_KEY = "agri:negotiation:jobs"
+DLQ_STREAM_KEY = "agri:negotiation:dlq"
 CONSUMER_GROUP = "worker_group"
 CONSUMER_NAME = "worker_1"
 TELEMETRY_CHANNEL = "agri:telemetry:updates"
+MAX_JOB_RETRIES = 3
+PEL_RECLAIM_IDLE_MS = 60000
 
 
 async def _build_initial_state(payload: dict, neg_id: str) -> dict:
@@ -153,6 +156,215 @@ async def _serialize_result(final_state: dict, neg_id: str) -> dict:
     }
 
 
+async def _move_to_dlq_and_ack(redis_client, msg_id: str, data: dict, error_reason: str):
+    """Send poisoned/exceeded-retry stream messages to DLQ and acknowledge them from the PEL."""
+    try:
+        await redis_client.xadd(
+            DLQ_STREAM_KEY,
+            {
+                "original_msg_id": str(msg_id),
+                "neg_id": str(data.get("neg_id", "unknown")),
+                "payload": str(data.get("payload", "{}")),
+                "error": error_reason[:500],
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    except Exception as dlq_err:
+        logger.warning(f"Failed writing to DLQ for {msg_id}: {dlq_err}")
+    await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, msg_id)
+    try:
+        from backend.core.metrics import WORKER_JOBS
+        WORKER_JOBS.labels(outcome="dlq").inc()
+    except Exception as m_err:
+        logger.debug(f"Failed incrementing DLQ worker metric: {m_err}")
+
+
+async def _process_job(redis_client, msg_id: str, data: dict) -> bool:
+    """Execute one negotiation job from Redis Stream and XACK when completed or dead-lettered."""
+    try:
+        payload = json.loads(data.get("payload", "{}"))
+    except Exception as parse_err:
+        logger.error(f"Malformed JSON payload in stream message {msg_id}: {parse_err}")
+        await _move_to_dlq_and_ack(redis_client, msg_id, data or {}, f"malformed_payload: {parse_err}")
+        return False
+
+    neg_id = data.get("neg_id", "unknown")
+    logger.info(f"📥 Processing negotiation job: {neg_id} ({msg_id})")
+
+    async def publish(event_type: str, event_data: dict):
+        await redis_client.publish(
+            TELEMETRY_CHANNEL,
+            json.dumps({
+                "negotiation_id": neg_id,
+                "event": {"type": event_type, "data": event_data},
+            }),
+        )
+
+    if graph_orchestrator is None:
+        err_msg = "LangGraph orchestrator unavailable; aborting job without simulated success."
+        logger.error(f"❌ {err_msg} ({neg_id})")
+        await Database.update_negotiation_async(neg_id, {
+            "status": "FAILED",
+            "summary": err_msg,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        await publish("status_update", {"message": f"❌ {err_msg}"})
+        await publish("negotiation_finished", {
+            "negotiation_id": neg_id,
+            "status": "FAILED",
+            "summary": err_msg,
+            "error": err_msg,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        await _move_to_dlq_and_ack(redis_client, msg_id, data or {}, "graph_orchestrator_unavailable")
+        return False
+
+    try:
+        await publish("status_update", {"message": f"🔄 LangGraph started for {neg_id}"})
+        initial_state = await _build_initial_state(payload, neg_id)
+
+        crop_val = initial_state.get("crop") or payload.get("crop", "Produce")
+        qty_val = initial_state.get("quantity") or payload.get("quantity", 100)
+        mp_val = initial_state.get("market_price") or payload.get("market_price", 0)
+        minp_val = initial_state.get("min_price") or payload.get("min_price", 0)
+        offers_val = initial_state.get("market_offers") or []
+
+        # Immediately save market offers and initial fields so frontend shows them
+        await Database.update_negotiation_async(neg_id, {
+            "crop": crop_val,
+            "quantity": qty_val,
+            "market_price": mp_val,
+            "min_price": minp_val,
+            "market_offers": offers_val,
+            "status": "ACTIVE"
+        })
+        await publish("market_offers_matched", {
+            "market_offers": offers_val,
+            "crop": crop_val,
+            "quantity": qty_val,
+            "market_price": mp_val,
+            "min_price": minp_val
+        })
+
+        final_state = dict(initial_state)
+        last_log_idx = 0
+
+        async for state in graph_orchestrator.astream(initial_state, stream_mode="values"):
+            final_state = state
+            logs = state.get("logs", [])
+            while last_log_idx < len(logs):
+                await publish("status_update", {"message": logs[last_log_idx]})
+                last_log_idx += 1
+
+            # If market_offers are generated/updated, sync them
+            if state.get("market_offers") and len(state.get("market_offers", [])) > 0:
+                offers_val = state["market_offers"]
+                await Database.update_negotiation_async(neg_id, {
+                    "market_offers": offers_val,
+                    "status": state.get("status", "ACTIVE")
+                })
+                await publish("market_offers_matched", {
+                    "market_offers": offers_val,
+                    "crop": state.get("crop") or crop_val,
+                    "quantity": state.get("quantity") or qty_val,
+                    "market_price": state.get("market_price") or mp_val,
+                    "min_price": state.get("min_price") or minp_val
+                })
+
+        result = await _serialize_result(final_state, neg_id)
+        if not result.get("crop"): result["crop"] = crop_val
+        if not result.get("quantity"): result["quantity"] = qty_val
+        if not result.get("market_price"): result["market_price"] = mp_val
+        if not result.get("min_price"): result["min_price"] = minp_val
+        if not result.get("market_offers"): result["market_offers"] = offers_val
+
+        await Database.update_negotiation_async(neg_id, result)
+        await publish("negotiation_finished", result)
+        logger.info(f"✅ Negotiation {neg_id} completed via LangGraph. Status: {result['status']}")
+        try:
+            from backend.core.metrics import WORKER_JOBS
+            WORKER_JOBS.labels(outcome="completed").inc()
+        except Exception as m_err:
+            logger.debug(f"Failed incrementing completed worker metric: {m_err}")
+    except Exception as e:
+        err_summary = f"LangGraph execution failed for {neg_id}: {e}"
+        logger.error(f"❌ {err_summary}", exc_info=True)
+        try:
+            await Database.update_negotiation_async(neg_id, {
+                "status": "FAILED",
+                "summary": err_summary,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception as db_err:
+            logger.error(f"Failed persisting FAILED status for {neg_id}: {db_err}", exc_info=True)
+        await publish("status_update", {"message": f"❌ {err_summary}"})
+        await publish("negotiation_finished", {
+            "negotiation_id": neg_id,
+            "status": "FAILED",
+            "summary": err_summary,
+            "error": str(e),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        await _move_to_dlq_and_ack(redis_client, msg_id, data or {}, f"graph_error: {e}")
+        return False
+
+    # Acknowledge processed message
+    await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, msg_id)
+    return True
+
+
+async def _reclaim_pending_jobs(redis_client, min_idle_ms: int = PEL_RECLAIM_IDLE_MS, count: int = 5):
+    """Recover unacknowledged jobs left in the Pending Entries List (PEL) via XAUTOCLAIM."""
+    try:
+        res = await redis_client.xautoclaim(
+            name=STREAM_KEY,
+            groupname=CONSUMER_GROUP,
+            consumername=CONSUMER_NAME,
+            min_idle_time=min_idle_ms,
+            start_id="0-0",
+            count=count,
+        )
+        claimed_messages = res[1] if isinstance(res, (list, tuple)) and len(res) > 1 else []
+        if not claimed_messages:
+            return 0
+
+        recovered = 0
+        for msg_id, data in claimed_messages:
+            if not data:
+                await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, msg_id)
+                continue
+
+            # Check delivery attempts via XPENDING range to prevent infinite poison-pill loops
+            deliveries = 1
+            try:
+                pend = await redis_client.xpending_range(
+                    STREAM_KEY, CONSUMER_GROUP, min=msg_id, max=msg_id, count=1
+                )
+                if pend:
+                    deliveries = int(pend[0].get("times_delivered", 1))
+            except Exception as pend_err:
+                logger.warning(f"Failed reading xpending_range for {msg_id}: {pend_err}")
+
+            if deliveries > MAX_JOB_RETRIES:
+                logger.error(f"Moving poisoned PEL message {msg_id} to DLQ after {deliveries} attempts.")
+                await _move_to_dlq_and_ack(redis_client, msg_id, data, f"exceeded_max_retries:{deliveries}")
+                continue
+
+            logger.info(f"♻️ Reclaimed stale PEL message {msg_id} (attempt {deliveries})")
+            ok = await _process_job(redis_client, msg_id, data)
+            if ok is not False:
+                recovered += 1
+                try:
+                    from backend.core.metrics import WORKER_JOBS
+                    WORKER_JOBS.labels(outcome="reclaimed").inc()
+                except Exception as m_err:
+                    logger.debug(f"Failed incrementing reclaimed worker metric: {m_err}")
+        return recovered
+    except Exception as exc:
+        logger.warning(f"PEL recovery check failed: {exc}")
+        return 0
+
+
 async def run_worker():
     logger.info("🚀 AgentWorker initializing...")
     await init_db()
@@ -164,11 +376,18 @@ async def run_worker():
     try:
         await redis_client.xgroup_create(STREAM_KEY, CONSUMER_GROUP, id="0", mkstream=True)
         logger.info(f"Consumer group '{CONSUMER_GROUP}' created on stream '{STREAM_KEY}'.")
-    except Exception:
-        pass  # Group already exists
+    except Exception as grp_err:
+        if "BUSYGROUP" in str(grp_err):
+            logger.debug(f"Consumer group '{CONSUMER_GROUP}' already exists.")
+        else:
+            logger.warning(f"xgroup_create warning for '{CONSUMER_GROUP}': {grp_err}")
+
+    # Recover any orphaned pending jobs from previous crashed worker runs immediately on boot
+    await _reclaim_pending_jobs(redis_client, min_idle_ms=0, count=10)
 
     logger.info("✅ AgentWorker ready. Listening for negotiation jobs...")
 
+    idle_cycles = 0
     while True:
         try:
             jobs = await redis_client.xreadgroup(
@@ -180,194 +399,17 @@ async def run_worker():
             )
 
             if not jobs:
+                idle_cycles += 1
+                if idle_cycles >= 10:
+                    idle_cycles = 0
+                    await _reclaim_pending_jobs(redis_client, min_idle_ms=PEL_RECLAIM_IDLE_MS, count=5)
                 await asyncio.sleep(0.1)
                 continue
 
+            idle_cycles = 0
             stream_name, messages = jobs[0]
             for msg_id, data in messages:
-                payload = json.loads(data.get("payload", "{}"))
-                neg_id = data.get("neg_id", "unknown")
-                logger.info(f"📥 Processing negotiation job: {neg_id}")
-
-                async def publish(event_type: str, event_data: dict):
-                    await redis_client.publish(
-                        TELEMETRY_CHANNEL,
-                        json.dumps({
-                            "negotiation_id": neg_id,
-                            "event": {"type": event_type, "data": event_data},
-                        }),
-                    )
-
-                use_fallback = True  # Default to fallback
-
-                if graph_orchestrator is not None:
-                    try:
-                        await publish("status_update", {"message": f"🔄 LangGraph started for {neg_id}"})
-                        initial_state = await _build_initial_state(payload, neg_id)
-                        
-                        crop_val = initial_state.get("crop") or payload.get("crop", "Produce")
-                        qty_val = initial_state.get("quantity") or payload.get("quantity", 100)
-                        mp_val = initial_state.get("market_price") or payload.get("market_price", 0)
-                        minp_val = initial_state.get("min_price") or payload.get("min_price", 0)
-                        offers_val = initial_state.get("market_offers") or []
-
-                        # Immediately save market offers and initial fields so frontend shows them
-                        await Database.update_negotiation_async(neg_id, {
-                            "crop": crop_val,
-                            "quantity": qty_val,
-                            "market_price": mp_val,
-                            "min_price": minp_val,
-                            "market_offers": offers_val,
-                            "status": "ACTIVE"
-                        })
-                        await publish("market_offers_matched", {
-                            "market_offers": offers_val,
-                            "crop": crop_val,
-                            "quantity": qty_val,
-                            "market_price": mp_val,
-                            "min_price": minp_val
-                        })
-                        
-                        final_state = dict(initial_state)
-                        last_log_idx = 0
-                        
-                        async for state in graph_orchestrator.astream(initial_state, stream_mode="values"):
-                            final_state = state
-                            logs = state.get("logs", [])
-                            while last_log_idx < len(logs):
-                                await publish("status_update", {"message": logs[last_log_idx]})
-                                last_log_idx += 1
-                                
-                            # If market_offers are generated/updated, sync them
-                            if state.get("market_offers") and len(state.get("market_offers", [])) > 0:
-                                offers_val = state["market_offers"]
-                                await Database.update_negotiation_async(neg_id, {
-                                    "market_offers": offers_val,
-                                    "status": state.get("status", "ACTIVE")
-                                })
-                                await publish("market_offers_matched", {
-                                    "market_offers": offers_val,
-                                    "crop": state.get("crop") or crop_val,
-                                    "quantity": state.get("quantity") or qty_val,
-                                    "market_price": state.get("market_price") or mp_val,
-                                    "min_price": state.get("min_price") or minp_val
-                                })
-                                    
-                        result = await _serialize_result(final_state, neg_id)
-                        if not result.get("crop"): result["crop"] = crop_val
-                        if not result.get("quantity"): result["quantity"] = qty_val
-                        if not result.get("market_price"): result["market_price"] = mp_val
-                        if not result.get("min_price"): result["min_price"] = minp_val
-                        if not result.get("market_offers"): result["market_offers"] = offers_val
-
-                        await Database.update_negotiation_async(neg_id, result)
-                        await publish("negotiation_finished", result)
-                        logger.info(f"✅ Negotiation {neg_id} completed via LangGraph. Status: {result['status']}")
-                        use_fallback = False
-                    except Exception as e:
-                        logger.error(f"❌ LangGraph error for {neg_id}: {e}", exc_info=True)
-                        logger.info("Falling back to simulation mode...")
-
-                if use_fallback:
-                    # ── FALLBACK SIMULATION ──────────────────────────────
-                    # Guarantees the frontend graph + logs render for demo
-                    logger.info(f"🎬 Running fallback simulation for {neg_id}")
-                    crop = payload.get("crop", "Produce")
-                    min_price = float(payload.get("min_price", 18) or 18)
-
-                    from backend.services.negotiation_service import NegotiationService
-                    service = NegotiationService(db=None)
-                    market_offers = await service._generate_market_offers(payload)
-                    
-                    await Database.update_negotiation_async(neg_id, {
-                        "crop": crop,
-                        "quantity": payload.get("quantity", 100),
-                        "market_price": payload.get("market_price", min_price * 1.1),
-                        "min_price": min_price,
-                        "market_offers": market_offers,
-                        "status": "ACTIVE"
-                    })
-                    await publish("market_offers_matched", {
-                        "market_offers": market_offers,
-                        "crop": crop,
-                        "quantity": payload.get("quantity", 100),
-                        "market_price": payload.get("market_price", min_price * 1.1),
-                        "min_price": min_price
-                    })
-
-                    await publish("status_update", {"message": f"🔄 LangGraph started for {neg_id}"})
-                    await asyncio.sleep(0.5)
-
-                    await publish("status_update", {"message": f"📋 [Planner] Strategy: Identify premium buyers for {crop} near {payload.get('location', 'Market')}."})
-                    await asyncio.sleep(0.5)
-                    await publish("status_update", {"message": f"🎯 [Matching Engine] Matched {len(market_offers)} buyers for {crop}"})
-                    await asyncio.sleep(0.5)
-
-                    farmer_prices = [min_price * 1.2, min_price * 1.1, min_price * 1.0]
-                    buyer_prices = [min_price * 0.75, min_price * 0.85, min_price * 1.0]
-
-                    history = []
-                    for r in range(3):
-                        fp = round(farmer_prices[r], 1)
-                        bp = round(buyer_prices[r], 1)
-
-                        await publish("counter_offer", {
-                            "price": fp, "agent": "farmer", "round": r + 1,
-                            "negotiation_id": neg_id,
-                            "message": f"👨‍🌾 [Farmer] Round {r+1} ask: ₹{fp}/kg"
-                        })
-                        history.append({"agent": "farmer", "price": fp, "round": r + 1})
-                        await asyncio.sleep(1)
-
-                        await publish("counter_offer", {
-                            "price": bp, "agent": "buyer", "round": r + 1,
-                            "negotiation_id": neg_id,
-                            "message": f"🛒 [Buyer] Round {r+1} bid: ₹{bp}/kg"
-                        })
-                        history.append({"agent": "buyer", "price": bp, "round": r + 1})
-                        await asyncio.sleep(1)
-
-                    final_price = round(min_price * 1.0, 1)
-                    deal = {
-                        "final_price": final_price,
-                        "status": "DEAL",
-                        "round": 3,
-                        "buyer_name": market_offers[0]["buyer_name"] if market_offers else "AgriMart Aggregator"
-                    }
-                    transport_plan = {
-                        "agent": "Regional AgriExpress Logistics",
-                        "vehicle_id": "V02",
-                        "vehicle_name": "Tata Ace Gold",
-                        "vehicle_type": "Mini Truck",
-                        "distance": 120.0,
-                        "cost": round(float(payload.get("quantity", 1000)) * 1.8, 2),
-                        "status": "CONFIRMED"
-                    }
-                    deal["transport_plan"] = transport_plan
-                    
-                    result = {
-                        "negotiation_id": neg_id,
-                        "status": "DEAL",
-                        "final_price": final_price,
-                        "deal": deal,
-                        "transport_plan": transport_plan,
-                        "summary": f"Deal at ₹{final_price}/kg with AgriMart Aggregator",
-                        "logs": [f"📋 [Planner] {crop} negotiation strategy set.", f"✅ Deal reached at ₹{final_price}/kg!"],
-                        "history": history,
-                        "market_offers": market_offers,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    await publish("status_update", {"message": f"✅ [Validator] Deal reached at ₹{final_price}/kg!"})
-                    await publish("status_update", {"message": f"🧐 [Reflection] {crop} negotiation ended with DEAL after 3 rounds."})
-                    try:
-                        await Database.update_negotiation_async(neg_id, result)
-                    except Exception as db_err:
-                        logger.warning(f"DB update failed: {db_err}")
-                    await publish("negotiation_finished", result)
-                    logger.info(f"✅ Negotiation {neg_id} completed via FALLBACK. Status: DEAL")
-
-                # Acknowledge processed message
-                await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, msg_id)
+                await _process_job(redis_client, msg_id, data)
 
         except Exception as e:
             logger.error(f"Worker loop error: {e}", exc_info=True)

@@ -169,6 +169,8 @@ def normalize_crop_name(crop_input: Any) -> Optional[str]:
     
     cleaned = crop_input.strip().lower()
     
+
+
     # 1. Exact alias match
     if cleaned in CROP_ALIAS_LOOKUP:
         return CROP_ALIAS_LOOKUP[cleaned]
@@ -178,9 +180,11 @@ def normalize_crop_name(crop_input: Any) -> Optional[str]:
     if sub_match in CROP_ALIAS_LOOKUP:
         return CROP_ALIAS_LOOKUP[sub_match]
 
-    # 3. Substring check against canonical names and main aliases
-    for alias, canonical in CROP_ALIAS_LOOKUP.items():
-        if alias in cleaned or cleaned in alias:
+    # 3. Whole-word boundary search for aliases (longest alias first to prevent partial matches)
+    for alias, canonical in sorted(CROP_ALIAS_LOOKUP.items(), key=lambda x: len(x[0]), reverse=True):
+        if '(' in alias or ')' in alias:
+            continue
+        if re.search(r'\b' + re.escape(alias) + r'\b', cleaned):
             return canonical
 
     return None

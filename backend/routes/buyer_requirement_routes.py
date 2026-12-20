@@ -331,9 +331,9 @@ async def _get_and_authorize_requirement(
         owner_id = state.get("buyer_id")
 
     # 5. Check ownership against current user
-    user_id = current_user.get("sub") or current_user.get("id")
-    role = current_user.get("role")
-    if owner_id and owner_id != user_id and role != "admin":
+    user_id = current_user.get("sub") or current_user.get("user_id") or current_user.get("id")
+    role = str(current_user.get("role") or "").lower()
+    if role != "admin" and (not owner_id or owner_id != user_id):
         raise HTTPException(status_code=403, detail="You do not own this requirement")
 
     return req, state
@@ -499,12 +499,63 @@ async def execute_full_requirement_workflow(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Executes the entire multi-agent supply chain pipeline sequentially across all selected agents.
+    Executes the entire multi-agent supply chain pipeline sequentially across all selected agents
+    using the canonical LangGraph MasterAgriSupplyChainGraph with HITL gating.
     """
     req, state = await _get_and_authorize_requirement(requirement_id, current_user)
     from backend.services.buyer_workflow_service import buyer_workflow_service
     try:
-        updated = await buyer_workflow_service.execute_full_workflow(requirement_id)
+        try:
+            updated = await buyer_workflow_service.execute_via_master_graph(requirement_id)
+        except Exception as e_master:
+            # Fallback to sequential step execution if master graph encounters an edge case
+            updated = await buyer_workflow_service.execute_full_workflow(requirement_id)
+        valid_actions = buyer_workflow_service.get_valid_next_actions(updated)
+        return {
+            "success": True,
+            "workflow": updated,
+            "valid_next_actions": valid_actions
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{requirement_id}/workflow/approve")
+async def approve_requirement_contract(
+    requirement_id: str,
+    payload: Optional[dict] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Human-in-the-Loop Approval Gate:
+    Resumes an interrupted master supply chain graph thread at 'contract_signing',
+    generates the immutable digital signature hash, and persists the completed plan.
+    """
+    role = str(current_user.get("role") or "").lower()
+    if role not in ("buyer", "admin"):
+        raise HTTPException(status_code=403, detail="Only buyer or admin roles can approve procurement contracts")
+
+    req, state = await _get_and_authorize_requirement(requirement_id, current_user)
+    from backend.services.buyer_workflow_service import buyer_workflow_service
+    approver = (
+        (current_user.get("full_name") or current_user.get("name") or current_user.get("email") or current_user.get("sub"))
+        if isinstance(current_user, dict) else "Authorized Signatory"
+    )
+    expected_deal_terms = None
+    is_dry_run = False
+    if isinstance(payload, dict):
+        expected_deal_terms = payload.get("expected_deal_terms")
+        if expected_deal_terms is not None and not isinstance(expected_deal_terms, dict):
+            raise HTTPException(status_code=400, detail="'expected_deal_terms' must be a JSON object")
+        is_dry_run = bool(payload.get("is_dry_run", False))
+
+    try:
+        updated = await buyer_workflow_service.approve_and_finalize_contract(
+            requirement_id,
+            approver=approver,
+            expected_deal_terms=expected_deal_terms,
+            is_dry_run=is_dry_run,
+        )
         valid_actions = buyer_workflow_service.get_valid_next_actions(updated)
         return {
             "success": True,

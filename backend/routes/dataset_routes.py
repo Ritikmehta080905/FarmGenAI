@@ -2,10 +2,11 @@
 API Routes for Dataset Inventory and Relational Join Operations (Phase 8)
 """
 
-from fastapi import APIRouter, HTTPException, Query, Body
+from fastapi import APIRouter, HTTPException, Query, Body, Depends
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from backend.services.dataset_join_service import DatasetJoinService
+from backend.core.security import get_current_user
 
 router = APIRouter(prefix="/datasets", tags=["Datasets & Relational Joins"])
 join_service = DatasetJoinService()
@@ -23,7 +24,7 @@ class JoinRequest(BaseModel):
 
 
 @router.get("/inventory", summary="Audit and list all datasets in repository")
-async def get_dataset_inventory():
+async def get_dataset_inventory(current_user: dict = Depends(get_current_user)):
     """Returns detailed schema, row counts, candidate keys, and provenance for all datasets."""
     try:
         inv = join_service.get_inventory()
@@ -37,7 +38,7 @@ async def get_dataset_inventory():
 
 
 @router.post("/join/preview", summary="Preview composite join with cardinality & multiplication checks")
-async def preview_dataset_join(req: JoinRequest):
+async def preview_dataset_join(req: JoinRequest, current_user: dict = Depends(get_current_user)):
     """
     Simulates composite join across 2-4 keys.
     Audits matched/unmatched records, cardinality (1:1, 1:N, M:N), and warns on row multiplication.
@@ -64,10 +65,12 @@ async def preview_dataset_join(req: JoinRequest):
 
 
 @router.post("/join/execute", summary="Execute and optionally persist joined dataset")
-async def execute_dataset_join(req: JoinRequest):
+async def execute_dataset_join(req: JoinRequest, current_user: dict = Depends(get_current_user)):
     """
     Executes full composite join, generating an immutable output artifact without touching source files.
     """
+    if req.save_output and str(current_user.get("role", "")).lower() != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required to save dataset artifacts")
     try:
         result = join_service.execute_join(
             dataset_a_name=req.dataset_a,

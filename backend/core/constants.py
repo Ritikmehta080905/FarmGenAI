@@ -275,13 +275,13 @@ def get_allowed_agents(stakeholder_role: str, workflow_mode: str) -> list:
 # ─────────────────────────────────────────────────────────────────────────────
 
 STATUTORY_BENCHMARKS: Dict[str, Dict[str, float]] = {
-    "Sugarcane": {"benchmark": 315.0,  "unit": "per_quintal"},  # FRP 2025-26
-    "Soybean":   {"benchmark": 43.36,  "unit": "per_kg"},       # MSP 2025-26: ₹4336/quintal
-    "Cotton":    {"benchmark": 70.21,  "unit": "per_kg"},       # MSP 2025-26: ₹7021/quintal (medium)
-    "Jowar":     {"benchmark": 33.71,  "unit": "per_kg"},       # MSP 2025-26: ₹3371/quintal (hybrid)
-    "Onion":     {"benchmark": 15.0,   "unit": "per_kg"},       # Market reference (no official MSP)
-    "Bajra":     {"benchmark": 25.50,  "unit": "per_kg"},       # MSP 2025-26: ₹2550/quintal
-    "Rice":      {"benchmark": 23.00,  "unit": "per_kg"},       # MSP 2025-26: ₹2300/quintal (common)
+    "Sugarcane": {"benchmark": 340.0,  "unit": "per_quintal"},  # FRP (₹3.40/kg)
+    "Soybean":   {"benchmark": 48.92,  "unit": "per_kg"},       # MSP: ₹4892/quintal
+    "Cotton":    {"benchmark": 71.21,  "unit": "per_kg"},       # MSP: ₹7121/quintal
+    "Jowar":     {"benchmark": 33.71,  "unit": "per_kg"},       # MSP: ₹3371/quintal
+    "Onion":     {"benchmark": 25.00,  "unit": "per_kg"},       # Market reference (no official MSP)
+    "Bajra":     {"benchmark": 26.25,  "unit": "per_kg"},       # MSP: ₹2625/quintal
+    "Rice":      {"benchmark": 23.00,  "unit": "per_kg"},       # MSP: ₹2300/quintal
 }
 
 # Ceiling = max(target_price × 1.35, benchmark × 1.40) — anti-hallucination guard

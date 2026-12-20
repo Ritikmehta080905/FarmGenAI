@@ -3,7 +3,11 @@ import { Navigate } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 
 export default function RoleRouter() {
-  const { user } = useAuth();
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return null;
+  }
 
   if (!user) {
     return <Navigate to="/login" replace />;
@@ -25,6 +29,6 @@ export default function RoleRouter() {
     case 'admin':
       return <Navigate to="/dashboard/admin" replace />;
     default:
-      return <Navigate to="/dashboard/farmer" replace />;
+      return <Navigate to="/login" replace />;
   }
 }

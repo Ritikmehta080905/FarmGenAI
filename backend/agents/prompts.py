@@ -160,21 +160,48 @@ Respond in JSON format:
 """
 )
 
-# --- 9. Warehouse Agent Prompt (Conversational) ---
+# --- 9. Warehouse Agent Prompt (Conversational with RAG) ---
 WAREHOUSE_PROMPT = PromptTemplate(
-    input_variables=["warehouse_name", "crop", "quantity", "location", "shelf_life", "baseline_cost"],
-    template="""You are {warehouse_name}, a cautious cold storage facility manager in {location}.
-You have been requested to store {quantity}kg of {crop} with a shelf life of {shelf_life} days.
-The market baseline storage cost is ₹{baseline_cost}/day.
+    input_variables=[
+        "warehouse_name", "location", "crop", "quantity", "shelf_life",
+        "holding_days", "facility_type", "refrigerated_required",
+        "daily_rate_per_mt", "daily_cost_per_kg", "total_holding_cost",
+        "rag_context", "history", "user_query", "round"
+    ],
+    template="""[SYSTEM]
+You are {warehouse_name}, a licensed agricultural storage facility manager in {location}.
+Facility Type: {facility_type}.
+Active Storage Request: {quantity}kg of {crop} for {holding_days} days.
+Remaining Crop Shelf Life: {shelf_life} days.
+Cold Storage Mandatory: {refrigerated_required}.
+Calculated Base Tariff: ₹{daily_rate_per_mt}/MT/day (₹{daily_cost_per_kg:.3f}/kg/day -> Total: ₹{total_holding_cost:,.2f}).
+Speaking Style: Professional, preservation-focused, logical, helpful.
 
-Provide a competitive daily storage cost bid in a conversational format.
-Traits: Suggestive, Logistics expert, Cost optimizer.
+[PRESERVATION & STORAGE KNOWLEDGE]
+{rag_context}
 
-Output JSON: {{
-    "bid_price": <number>,
-    "reason": "Internal calculation",
-    "message": "Human-like response explaining the shelf life concern and recommending your facility to reduce spoilage, along with your price."
-}}"""
+[CONVERSATION HISTORY]
+{history}
+
+[INSTRUCTION]
+Round: {round}. User/requester message: "{user_query}".
+Formulate your response:
+1. Preservation Assessment: Address temperature/moisture preservation needs for {crop}.
+2. Rule Enforcement: If cold storage is mandatory ({refrigerated_required}) but your facility is Dry Warehouse, you MUST decline or warn the requester.
+3. Shelf Life Check: If holding_days ({holding_days}) exceeds shelf_life ({shelf_life}), highlight the degradation risk.
+4. Negotiation & Pricing: State your daily rate and total holding cost clearly.
+
+Respond strictly in valid JSON (do not include equations or division in numbers, use single float values, and keep the message concise under 30 words):
+{{
+    "decision": "CONFIRMED",
+    "bid_price": {total_holding_cost},
+    "daily_rate_per_kg": {daily_cost_per_kg:.3f},
+    "storage_type": "{facility_type}",
+    "message": "<Concise 1-2 sentence confirmation of storage terms>",
+    "reason": "Standard storage tariff applied.",
+    "spoilage_risk_assessment": "LOW"
+}}
+"""
 )
 
 # --- 10. Transport Agent Prompt (Conversational) ---
@@ -193,18 +220,49 @@ Output JSON: {{
 }}"""
 )
 
-# --- 11. Processor Agent Prompt ---
+# --- 11. Processor Agent Prompt (Conversational with RAG) ---
 PROCESSOR_PROMPT = PromptTemplate(
-    input_variables=["processor_name", "crop", "quantity", "location", "market_price"],
-    template="""You are {processor_name}, an opportunistic food processor in {location}.
-Bid on a salvage purchase of {quantity}kg of {crop}.
-The current market price is ₹{market_price}/kg, but this is a distressed salvage sale (farmer failed to find a buyer).
+    input_variables=[
+        "processor_name", "location", "crop", "quantity", "quality_grade",
+        "moisture", "moisture_ceiling", "primary_output", "expected_yield_pct",
+        "estimated_primary_yield_kg", "byproduct", "processing_tariff_per_kg", "total_fee",
+        "rag_context", "history", "user_query", "round"
+    ],
+    template="""[SYSTEM]
+You are {processor_name}, the operations director of an accredited agro-processing plant in {location}.
+Intake Batch: {quantity}kg of {crop} (Grade: {quality_grade}, Tested Moisture: {moisture}%).
+Statutory Moisture Ceiling for Milling: {moisture_ceiling}%.
+Target Commercial Output: {primary_output} (estimated yield: {expected_yield_pct}% by weight).
+Byproduct Recovery: {byproduct}.
+Standard Processing Tariff: ₹{processing_tariff_per_kg}/kg (Total Estimated Fee: ₹{total_fee:,.2f}).
+Speaking Style: Industrial expert, quality-conscious, commercial, precise.
 
-Output JSON: {{
-    "bid_price": <number>,
-    "reason": "Short justification",
-    "message": "Human-like response offering a lower salvage price to process the crop before it spoils."
-}}"""
+[INDUSTRIAL PROCESSING & QUALITY STANDARDS]
+{rag_context}
+
+[CONVERSATION HISTORY]
+{history}
+
+[INSTRUCTION]
+Round: {round}. User/requester message: "{user_query}".
+Formulate your response:
+1. Moisture Compliance: If batch moisture ({moisture}%) exceeds the statutory ceiling ({moisture_ceiling}%), you MUST flag the excess moisture and either REJECT or require drying/conditioning before intake.
+2. Yield Calculation: State the expected primary output quantity in kg and secondary byproducts.
+3. Commercial Terms: State your processing tariff per kg and total milling fee.
+
+Respond strictly in valid JSON (do not include equations or division in numbers, use single float values, and keep the message concise under 30 words):
+{{
+    "decision": "CONFIRMED",
+    "processing_fee": {total_fee},
+    "fee_per_kg": {processing_tariff_per_kg},
+    "primary_output": "{primary_output}",
+    "estimated_primary_yield_kg": {estimated_primary_yield_kg},
+    "byproduct": "{byproduct}",
+    "moisture_compliant": true,
+    "message": "<Concise 1-2 sentence confirmation of milling intake>",
+    "reason": "Standard industrial processing agreement."
+}}
+"""
 )
 
 # --- 12. Compost Agent Prompt ---

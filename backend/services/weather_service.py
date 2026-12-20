@@ -57,8 +57,9 @@ def get_current_weather(location: str) -> Dict[str, Any]:
     coords = CITY_COORDINATES.get(location, CITY_COORDINATES["Nashik"])
     lat, lon = coords["lat"], coords["lon"]
 
+    base_url = getattr(settings, "OPEN_METEO_BASE_URL", "https://api.open-meteo.com").rstrip("/")
     url = (
-        f"https://api.open-meteo.com/v1/forecast"
+        f"{base_url}/v1/forecast"
         f"?latitude={lat}&longitude={lon}"
         f"&current=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m"
         f"&forecast_days=1"

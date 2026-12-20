@@ -16,7 +16,7 @@ from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from backend.core.security import get_current_user_optional
+from backend.core.security import get_current_user
 from backend.services.agent_testing_service import AgentTestingService
 from backend.repositories.agent_test_repository import AgentTestRepository
 
@@ -33,9 +33,9 @@ class AgentTestExecuteRequest(BaseModel):
 
 
 def _check_agent_permissions(agent_type: str, user: Optional[Dict[str, Any]]):
-    """Enforces role-based permissions for agent testing."""
+    """Enforces strict role-based permissions for agent testing."""
     if not user:
-        return  # Allow testing for guest / demo explorer in isolated dry-run mode
+        raise HTTPException(status_code=401, detail="Authentication required for agent testing")
 
     role = (user.get("role") or "").lower()
     agent_norm = agent_type.lower().strip()
@@ -87,7 +87,7 @@ async def get_test_presets(agent_type: Optional[str] = Query(None, description="
 @router.post("/execute")
 async def execute_agent_test(
     payload: AgentTestExecuteRequest,
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
+    current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """
     Directly execute an agent test through its real backend implementation.
@@ -124,10 +124,12 @@ async def execute_agent_test(
 async def list_test_sessions(
     agent_type: Optional[str] = Query(None),
     limit: int = Query(30, ge=1, le=100),
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
+    current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """Retrieve persisted past agent testing sessions and traces."""
-    user_id = current_user.get("user_id") if current_user and current_user.get("role") != "admin" else None
+    role = str(current_user.get("role", "")).lower()
+    uid = current_user.get("user_id") or current_user.get("sub")
+    user_id = uid if role != "admin" else None
     sessions = await AgentTestRepository.list_sessions(agent_type=agent_type, user_id=user_id, limit=limit)
     return {
         "success": True,
@@ -137,11 +139,19 @@ async def list_test_sessions(
 
 
 @router.get("/sessions/{session_id}")
-async def get_test_session(session_id: str):
+async def get_test_session(
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
     """Retrieve full execution trace and telemetry for a specific test session."""
     session = await AgentTestRepository.get_by_id(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Test session not found")
+    role = str(current_user.get("role", "")).lower()
+    uid = str(current_user.get("user_id") or current_user.get("sub") or "")
+    sess_uid = session.get("user_id")
+    if role != "admin" and (not sess_uid or str(sess_uid) != uid):
+        raise HTTPException(status_code=403, detail="Not authorized to view this test session")
     return {
         "success": True,
         "data": session

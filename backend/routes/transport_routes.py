@@ -19,6 +19,22 @@ logger = logging.getLogger(__name__)
 
 from database.db import Database
 
+_TRANSPORT_OPERATOR_ROLES = {"transport", "transporter", "admin"}
+_BOOKING_ALLOWED_ROLES = {"farmer", "buyer", "transport", "transporter", "admin"}
+
+
+def _get_uid(current_user: dict) -> str:
+    return str(current_user.get("sub") or current_user.get("user_id") or current_user.get("id") or "")
+
+
+def _get_role(current_user: dict) -> str:
+    return str(current_user.get("role") or "").lower()
+
+
+def _require_transport_operator(current_user: dict) -> None:
+    if _get_role(current_user) not in _TRANSPORT_OPERATOR_ROLES:
+        raise HTTPException(status_code=403, detail="Transport operator or admin role required.")
+
 @router.get("/fleet")
 @router.get("/carriers")
 @router.get("")
@@ -42,6 +58,9 @@ async def book_transport(
     - Concurrency safety: atomic row locking on DBVehicle; raises 409 Conflict if already booked.
     - Unified dual-persistence: writes DBTransportBooking and DBBooking.
     """
+    if _get_role(current_user) not in _BOOKING_ALLOWED_ROLES:
+        raise HTTPException(status_code=403, detail="Role not permitted to book transport.")
+
     from backend.services.transporter_marketplace_service import reserve_vehicle_and_create_booking_async
     from backend.core.exceptions import VehicleAlreadyBookedException, ConflictException
     from backend.db.session import AsyncSessionLocal
@@ -141,6 +160,9 @@ async def get_booking(booking_id: str, current_user: dict = Depends(get_current_
     booking = await Database.get_booking_async(booking_id)
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
+    uid = _get_uid(current_user)
+    if _get_role(current_user) not in _TRANSPORT_OPERATOR_ROLES and booking.get("booked_by") != uid:
+        raise HTTPException(status_code=403, detail="Not authorized to view this transport booking.")
     return {"success": True, "data": booking}
 
 
@@ -172,6 +194,13 @@ async def update_booking_status(
     booking = await Database.get_booking_async(booking_id)
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
+
+    uid = _get_uid(current_user)
+    role = _get_role(current_user)
+    is_operator = role in _TRANSPORT_OPERATOR_ROLES
+    is_booker_cancel = booking.get("booked_by") == uid and payload.status == "CANCELLED"
+    if not is_operator and not is_booker_cancel:
+        raise HTTPException(status_code=403, detail="Not authorized to update this booking status.")
 
     valid_statuses = {"SCHEDULED", "IN_TRANSIT", "DELIVERED", "CANCELLED"}
     if payload.status not in valid_statuses:
@@ -226,6 +255,7 @@ async def get_route_estimate(
     fuel_efficiency_kmpl: float = Query(8.0, gt=0),
     return_trip: bool = Query(False),
     waiting_hours: float = Query(0.0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     Fetch alternate routes from OSRM and calculate estimated market value and floor prices
@@ -372,7 +402,8 @@ async def estimate_fuel_and_base_rate(
     location: str = "Ahmednagar",
     efficiency_kmpl: float = 10.0,
     capacity_kg: float = 5000.0,
-    vehicle_type: str = "Medium Truck"
+    vehicle_type: str = "Medium Truck",
+    current_user: dict = Depends(get_current_user),
 ):
     """
     Fetch live fuel price and calculate AI-suggested base rate per km.
@@ -408,7 +439,7 @@ async def estimate_fuel_and_base_rate(
     }
 
 @router.post("/plan")
-async def create_transport_plan(payload: TransportPlanInput):
+async def create_transport_plan(payload: TransportPlanInput, current_user: dict = Depends(get_current_user)):
     """
     Run full LangGraph Transport Agent workflow for a standalone transport requirement.
     Uses OSRM routing and deterministic cost calculation engine.
@@ -466,7 +497,7 @@ async def create_transport_plan(payload: TransportPlanInput):
 from backend.services.auto_negotiation_service import run_parallel_negotiation
 
 @router.post("/parallel-negotiate")
-async def parallel_negotiate_transport(payload: TransportPlanInput):
+async def parallel_negotiate_transport(payload: TransportPlanInput, current_user: dict = Depends(get_current_user)):
     """
     Finds top matching vehicles based on constraints and runs
     parallel AI negotiations with them to secure the best deal.
@@ -476,7 +507,7 @@ async def parallel_negotiate_transport(payload: TransportPlanInput):
 
 
 @router.post("/negotiate")
-async def negotiate_transport_price(payload: TransportNegotiationInput):
+async def negotiate_transport_price(payload: TransportNegotiationInput, current_user: dict = Depends(get_current_user)):
     """
     Run an interactive negotiation turn with the Transport Agent.
     Evaluates buyer offer against deterministic floor price and returns agent counter/decision.
@@ -497,13 +528,13 @@ async def negotiate_transport_price(payload: TransportNegotiationInput):
 
 
 @router.post("/requests")
-async def submit_transport_request(payload: TransportPlanInput):
+async def submit_transport_request(payload: TransportPlanInput, current_user: dict = Depends(get_current_user)):
     """Submit a standalone transport request and generate initial quote."""
-    return await create_transport_plan(payload)
+    return await create_transport_plan(payload, current_user=current_user)
 
 
 @router.get("/vehicles")
-async def list_transport_vehicles(status: Optional[str] = "AVAILABLE"):
+async def list_transport_vehicles(status: Optional[str] = "AVAILABLE", current_user: dict = Depends(get_current_user)):
     """List registered transport vehicles and current status."""
     vehicles = await get_all_vehicles(status_filter=status)
     return {"success": True, "count": len(vehicles), "data": vehicles}
@@ -512,22 +543,21 @@ async def list_transport_vehicles(status: Optional[str] = "AVAILABLE"):
 @router.get("/vehicles/me")
 async def list_my_transport_vehicles(current_user: dict = Depends(get_current_user)):
     """List registered transport vehicles owned by the current user."""
+    _require_transport_operator(current_user)
     from backend.db.session import AsyncSessionLocal
     from backend.db.models.transport_agent_models import DBVehicle
     from sqlalchemy import select
     
-    transporter_id = current_user.get("sub", "unknown")
+    transporter_id = _get_uid(current_user) or "unknown"
     
     async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(DBVehicle).where(DBVehicle.transporter_id == transporter_id)
-        )
-        vehicles = [v.__dict__ for v in result.scalars().all()]
-        
-        # If user has no custom vehicles assigned under their user id, fallback to active registered fleet
-        if not vehicles:
+        if _get_role(current_user) == "admin":
             result = await session.execute(select(DBVehicle))
-            vehicles = [v.__dict__ for v in result.scalars().all()]
+        else:
+            result = await session.execute(
+                select(DBVehicle).where(DBVehicle.transporter_id == transporter_id)
+            )
+        vehicles = [v.__dict__ for v in result.scalars().all()]
 
         # Clean up SQLAlchemy state
         for v in vehicles:
@@ -542,13 +572,14 @@ async def register_transport_vehicle(
     current_user: dict = Depends(get_current_user)
 ):
     """Register a new vehicle in the transport fleet."""
+    _require_transport_operator(current_user)
     v_dict = payload.model_dump()
     v_id = f"veh_{uuid.uuid4().hex[:6]}"
     v_dict["vehicle_id"] = v_id
     v_dict["status"] = "AVAILABLE"
     
     # Map 'transporter_id' to the logged-in user ID so they can own this vehicle
-    v_dict["transporter_id"] = current_user.get("sub", "unknown")
+    v_dict["transporter_id"] = _get_uid(current_user) or "unknown"
 
     # Add to DB
     from backend.db.session import AsyncSessionLocal
@@ -562,7 +593,7 @@ async def register_transport_vehicle(
 
 
 @router.get("/vehicles/{vehicle_id}")
-async def get_vehicle_details(vehicle_id: str):
+async def get_vehicle_details(vehicle_id: str, current_user: dict = Depends(get_current_user)):
     """Fetch details of a single vehicle by vehicle_id."""
     vehicles = await get_all_vehicles()
     for v in vehicles:
@@ -578,6 +609,7 @@ async def update_vehicle_details(
     current_user: dict = Depends(get_current_user)
 ):
     """Update details of a registered vehicle."""
+    _require_transport_operator(current_user)
     from backend.db.session import AsyncSessionLocal
     from backend.db.models.transport_agent_models import DBVehicle
     from sqlalchemy import select
@@ -589,6 +621,8 @@ async def update_vehicle_details(
         veh = result.scalars().first()
         if not veh:
             raise HTTPException(status_code=404, detail="Vehicle not found")
+        if _get_role(current_user) != "admin" and veh.transporter_id != _get_uid(current_user):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this vehicle.")
         for key, value in payload.items():
             if hasattr(veh, key) and key not in ("vehicle_id", "transporter_id"):
                 setattr(veh, key, value)
@@ -603,6 +637,7 @@ async def delete_vehicle(
     current_user: dict = Depends(get_current_user)
 ):
     """Remove a vehicle from the fleet."""
+    _require_transport_operator(current_user)
     from backend.db.session import AsyncSessionLocal
     from backend.db.models.transport_agent_models import DBVehicle
     from sqlalchemy import select
@@ -614,13 +649,15 @@ async def delete_vehicle(
         veh = result.scalars().first()
         if not veh:
             raise HTTPException(status_code=404, detail="Vehicle not found")
+        if _get_role(current_user) != "admin" and veh.transporter_id != _get_uid(current_user):
+            raise HTTPException(status_code=403, detail="Not authorized to delete this vehicle.")
         await session.delete(veh)
         await session.commit()
         return {"success": True, "message": "Vehicle removed successfully"}
 
 
 @router.post("/vehicles/search")
-async def search_vehicles_endpoint(payload: Dict[str, Any]):
+async def search_vehicles_endpoint(payload: Dict[str, Any], current_user: dict = Depends(get_current_user)):
     """Search vehicles matching quantity and refrigeration filters."""
     quantity_kg = float(payload.get("quantity_kg", 1000.0))
     refrigerated = bool(payload.get("refrigerated", False))
@@ -630,7 +667,7 @@ async def search_vehicles_endpoint(payload: Dict[str, Any]):
 
 
 @router.post("/vehicles/recommend")
-async def recommend_vehicles_endpoint(payload: Dict[str, Any]):
+async def recommend_vehicles_endpoint(payload: Dict[str, Any], current_user: dict = Depends(get_current_user)):
     """Score and rank candidate vehicles for a given transport requirement."""
     from backend.services.vehicle_service import filter_suitable_vehicles
     from backend.services.recommendation_service import recommend_vehicles_for_request
@@ -643,15 +680,17 @@ async def recommend_vehicles_endpoint(payload: Dict[str, Any]):
 
 
 @router.get("/trips")
-async def list_transport_trips(limit: int = 50):
+async def list_transport_trips(limit: int = 50, current_user: dict = Depends(get_current_user)):
     """List recent completed and active transport trips."""
+    _require_transport_operator(current_user)
     trips = await Database.list_transport_trips_async(limit=limit)
     return {"success": True, "count": len(trips), "data": trips}
 
 
 @router.get("/trips/{trip_id}")
-async def get_transport_trip_details(trip_id: str):
+async def get_transport_trip_details(trip_id: str, current_user: dict = Depends(get_current_user)):
     """Fetch stored details of a transport trip."""
+    _require_transport_operator(current_user)
     trip = await Database.get_transport_trip_async(trip_id)
     if not trip:
         raise HTTPException(status_code=404, detail="Transport trip not found")
@@ -659,7 +698,7 @@ async def get_transport_trip_details(trip_id: str):
 
 
 @router.get("/parameters")
-async def get_transport_cost_parameters():
+async def get_transport_cost_parameters(current_user: dict = Depends(get_current_user)):
     """Retrieve cost calculation parameters and active fuel price benchmarks."""
     fuel_info = await get_fuel_price("Diesel", "Maharashtra")
     return {
@@ -670,7 +709,7 @@ async def get_transport_cost_parameters():
 
 
 @router.post("/marketplace/search")
-async def search_transporter_marketplace(payload: Dict[str, Any]):
+async def search_transporter_marketplace(payload: Dict[str, Any], current_user: dict = Depends(get_current_user)):
     """
     Search and rank candidate transport providers across large candidate pools.
     Separates Transporter Providers from Vehicles, picking one best vehicle per provider.
@@ -686,7 +725,7 @@ async def search_transporter_marketplace(payload: Dict[str, Any]):
 
 
 @router.post("/marketplace/negotiate")
-async def adaptive_expansion_negotiation_endpoint(payload: Dict[str, Any]):
+async def adaptive_expansion_negotiation_endpoint(payload: Dict[str, Any], current_user: dict = Depends(get_current_user)):
     """
     Executes windowed adaptive candidate expansion negotiation across ranked providers.
     Contracts sequential batches (e.g. 1-5 -> 6-10) until deal or exhaustion.
@@ -714,7 +753,7 @@ async def adaptive_expansion_negotiation_endpoint(payload: Dict[str, Any]):
 
 
 @router.post("/settlement-audit")
-async def audit_settlement_endpoint(payload: Dict[str, Any]):
+async def audit_settlement_endpoint(payload: Dict[str, Any], current_user: dict = Depends(get_current_user)):
     """
     Audits post-deal economic settlement feasibility.
     Guarantees farmer product floor price is protected against actual carrier freight.

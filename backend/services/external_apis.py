@@ -17,12 +17,13 @@ import random
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("backend.services.external_apis")
 
 # ── API Keys & Config ────────────────────────────────────────────────────────
-DATA_GOV_IN_API_KEY = os.getenv("DATA_GOV_IN_API_KEY", "")
+DATA_GOV_IN_API_KEY = os.getenv("DATA_GOV_IN_API_KEY") or os.getenv("DATA_GOV_API_KEY", "")
 # data.gov.in dataset: "Current Daily Price of Various Commodities from Various Markets (Mandi)"
 DATA_GOV_IN_BASE_URL = "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070"
 # Farmer.in public API — no key required

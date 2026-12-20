@@ -84,9 +84,7 @@ export default function NegotiationRoom() {
       ? false
       : Boolean(
           user?.role === 'buyer' ||
-          user?.role === 'trader' ||
           localStorage.getItem('user_role') === 'buyer' ||
-          localStorage.getItem('user_role') === 'trader' ||
           window.location.pathname.includes('/buyer')
         );
 
@@ -1083,7 +1081,7 @@ export default function NegotiationRoom() {
       setMessages(prev => [...prev, newMsg]);
     }
 
-    if (lastMessage.log || lastMessage.type === 'log') {
+    if (lastMessage.log || lastMessage.type === 'log' || lastMessage.event === 'NEGOTIATION_LOG') {
       const logText = lastMessage.log || lastMessage.message || JSON.stringify(lastMessage);
       const tagMatch = logText.match(/\[(.*?)\]/);
       const tag = tagMatch ? tagMatch[1] : 'Agent';
@@ -1278,11 +1276,11 @@ export default function NegotiationRoom() {
     ]);
 
     // Automatically advance to next selected phase (Transport -> Warehouse -> Processor -> Summary)
-    const nextPhase: AgentPhase = (requestedServices.hasTransport && !updated['TRANSPORT'])
+    const nextPhase: AgentPhase = (requestedServices.hasTransport && !completedPhases['TRANSPORT'])
       ? 'TRANSPORT'
-      : (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+      : (requestedServices.hasWarehouse && !completedPhases['WAREHOUSE'])
         ? 'WAREHOUSE'
-        : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+        : (requestedServices.hasProcessor && !completedPhases['PROCESSOR'])
           ? 'PROCESSOR'
           : 'SUMMARY';
 
@@ -1314,11 +1312,11 @@ export default function NegotiationRoom() {
       { time: new Date().toLocaleTimeString(), tag: 'Phase Bypass', text: `[Phase 1 Farmer] Produce phase bypassed (${reason}). Proceeding to logistics.`, color: 'text-amber-400' }
     ]);
 
-    const nextPhase: AgentPhase = (requestedServices.hasTransport && !updated['TRANSPORT'])
+    const nextPhase: AgentPhase = (requestedServices.hasTransport && !completedPhases['TRANSPORT'])
       ? 'TRANSPORT'
-      : (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+      : (requestedServices.hasWarehouse && !completedPhases['WAREHOUSE'])
         ? 'WAREHOUSE'
-        : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+        : (requestedServices.hasProcessor && !completedPhases['PROCESSOR'])
           ? 'PROCESSOR'
           : 'SUMMARY';
 
@@ -1659,9 +1657,9 @@ export default function NegotiationRoom() {
     ]);
 
     // Automatically advance after phase 2 to the next selected phase (Warehouse -> Processor -> Summary)
-    const nextPhase: AgentPhase = (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+    const nextPhase: AgentPhase = (requestedServices.hasWarehouse && !completedPhases['WAREHOUSE'])
       ? 'WAREHOUSE'
-      : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+      : (requestedServices.hasProcessor && !completedPhases['PROCESSOR'])
         ? 'PROCESSOR'
         : 'SUMMARY';
 
@@ -1691,9 +1689,9 @@ export default function NegotiationRoom() {
     });
 
     // Automatically advance after phase 2 to next selected phase
-    const nextPhase: AgentPhase = (requestedServices.hasWarehouse && !updated['WAREHOUSE'])
+    const nextPhase: AgentPhase = (requestedServices.hasWarehouse && !completedPhases['WAREHOUSE'])
       ? 'WAREHOUSE'
-      : (requestedServices.hasProcessor && !updated['PROCESSOR'])
+      : (requestedServices.hasProcessor && !completedPhases['PROCESSOR'])
         ? 'PROCESSOR'
         : 'SUMMARY';
 
@@ -3630,7 +3628,7 @@ export default function NegotiationRoom() {
       <TransactionValidationModal
         isOpen={showValidationModal}
         onClose={() => setShowValidationModal(false)}
-        transactionData={agreementData || {
+        dealData={agreementData || {
           price: agreedProducePrice,
           farmer: farmerRecord?.counterParty || farmerName,
           buyer: buyerName || user?.name || 'Buyer Enterprise',

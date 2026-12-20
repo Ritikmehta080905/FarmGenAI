@@ -27,7 +27,7 @@ logger = logging.getLogger("WarehouseAgentWorkflow")
 DATASET_PATH = Path(__file__).resolve().parent.parent.parent / "dataset" / "warehouses.json"
 
 PERISHABLE_CROPS = {
-    "tomato", "strawberry", "grape", "banana", "mango", "pomegranate",
+    "tomato", "onion", "strawberry", "grape", "banana", "mango", "pomegranate",
     "orange", "citrus", "vegetables", "chilli", "capsicum"
 }
 

@@ -196,11 +196,19 @@ export default function BuyerDashboard() {
   // Real-Time Event Listener matching Farmer Dashboard
   useEffect(() => {
     if (lastMessage) {
-      if (lastMessage.event === 'NEGOTIATION_FINISHED' || lastMessage.event === 'DEAL_ACCEPTED') {
+      const evtType = lastMessage.event || lastMessage.type;
+      if (evtType === 'NEGOTIATION_FINISHED' || evtType === 'NEGOTIATION_COMPLETED' || evtType === 'DEAL_ACCEPTED') {
         refetchNegotiations();
         refetchListings();
         refetchRequirements();
-      } else if (lastMessage.event === 'OFFER_MADE' || lastMessage.event === 'COUNTER_OFFER' || lastMessage.event === 'SYNC_STATE') {
+      } else if (
+        evtType === 'NEGOTIATION_LOG' ||
+        evtType === 'SCENARIO_READY' ||
+        evtType === 'MARKET_OFFERS_MATCHED' ||
+        evtType === 'OFFER_MADE' ||
+        evtType === 'COUNTER_OFFER' ||
+        evtType === 'SYNC_STATE'
+      ) {
         refetchNegotiations();
       }
     }

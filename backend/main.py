@@ -111,6 +111,7 @@ app = FastAPI(
 
 try:
     from prometheus_fastapi_instrumentator import Instrumentator
+    import backend.core.metrics  # noqa: F401 - register custom Prometheus counters
     Instrumentator().instrument(app).expose(app, endpoint="/metrics")
 except Exception as e:
     logger.warning(f"Prometheus instrumentator not loaded: {e}")
@@ -124,20 +125,25 @@ app.add_exception_handler(Exception, global_exception_handler)
 app.add_middleware(RateLimitMiddleware, max_requests=120, window_seconds=60)
 
 # ── CORS ──
+_default_cors_origins = [
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+]
+_extra_cors = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5500",
-        "http://127.0.0.1:5500",
-        "http://localhost:8000",
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://localhost:8080",
-    ],
-    allow_origin_regex=r"https?://.*",
+    allow_origins=list(dict.fromkeys(_default_cors_origins + _extra_cors)),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Enforce-Rate-Limit"],
 )
 
 # Serve uploaded crop images and documents

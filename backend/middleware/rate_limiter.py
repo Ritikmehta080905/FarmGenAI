@@ -5,6 +5,7 @@ Sliding-window in-memory rate limiter middleware.
 Default: 60 requests / 60 seconds per IP.
 """
 
+import os
 import time
 import logging
 from collections import defaultdict, deque
@@ -23,12 +24,28 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # {ip: deque of timestamps}
         self._buckets: dict = defaultdict(deque)
 
+    @staticmethod
+    def _extract_client_ip(request: Request) -> str:
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            first_ip = xff.split(",")[0].strip()
+            if first_ip:
+                return first_ip
+        x_real = request.headers.get("x-real-ip")
+        if x_real and x_real.strip():
+            return x_real.strip()
+        return request.client.host if request.client else "unknown"
+
     async def dispatch(self, request: Request, call_next):
         # Skip rate limiting for health checks and static paths
         if request.url.path in ("/health", "/", "/docs", "/openapi.json"):
             return await call_next(request)
 
-        ip = request.client.host if request.client else "unknown"
+        # Under pytest monolithic runs, skip rate limiting unless explicitly opted in for limiter tests
+        if os.getenv("TESTING") == "1" and request.headers.get("x-enforce-rate-limit") != "1":
+            return await call_next(request)
+
+        ip = self._extract_client_ip(request)
         now = time.monotonic()
         bucket = self._buckets[ip]
 
@@ -47,5 +64,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             )
 
         bucket.append(now)
+
+        # Periodically prune stale empty IP buckets to keep memory bounded
+        if len(self._buckets) > 1024:
+            stale = [k for k, dq in self._buckets.items() if not dq or now - dq[-1] > self.window_seconds]
+            for k in stale:
+                self._buckets.pop(k, None)
+
         return await call_next(request)
 

@@ -313,6 +313,7 @@ async def negotiate(state: TransportAgentState) -> Dict[str, Any]:
         mp = await rag_service.query_mandi_records(rag_query, n_results=3, crop=crop)
         rm = await rag_service.query_strategies(rag_query, n_results=3, crop=crop)
         ck = rag_service.query_crop_knowledge(rag_query, crop=crop, n_results=3)
+        tk = rag_service.query_transport_knowledge(rag_query, vehicle_type=v_type, location=pickup, n_results=3)
 
         def _fmt(res):
             fmt = []
@@ -328,6 +329,7 @@ async def negotiate(state: TransportAgentState) -> Dict[str, Any]:
         rag_results["market_prices"] = _fmt(mp)
         rag_results["reflection_memory"] = _fmt(rm)
         rag_results["crop_knowledge"] = _fmt(ck)
+        rag_results["transport_knowledge"] = _fmt(tk)
     except Exception as e:
         logger.warning(f"RAG Retrieval failed: {e}")
 
@@ -348,6 +350,7 @@ async def negotiate(state: TransportAgentState) -> Dict[str, Any]:
     - History: {json.dumps(state.get("negotiation_history", []))}
     
     RAG CONTEXT (Real World Knowledge):
+    - Transport Knowledge: {json.dumps(rag_results.get("transport_knowledge", [])[:2])}
     - Strategies: {json.dumps(rag_results.get("reflection_memory", [])[:2])}
     - Crop Knowledge: {json.dumps(rag_results.get("crop_knowledge", [])[:2])}
 
@@ -398,6 +401,11 @@ async def negotiate(state: TransportAgentState) -> Dict[str, Any]:
             decision = "ACCEPT"
             counter = buyer_offer
             explanation = f"Offer of ₹{buyer_offer} meets or exceeds minimum operating floor of ₹{floor_price}. Accepted!"
+        # Guardrail: Do not prematurely REJECT before max_rounds; issue structured COUNTER instead
+        elif decision == "REJECT" and current_round < max_rounds:
+            decision = "COUNTER"
+            counter = max(floor_price, float(counter) if counter else target_price)
+            explanation = "Deterministic override: Counter-offer issued instead of premature early-round rejection. " + explanation
     else:
         is_fallback = True
         explanation = "Deterministic negotiation fallback: "

@@ -8,11 +8,11 @@ import PaymentCard from '@/features/logistics/components/PaymentCard';
 import { useNotification } from '@/contexts/NotificationContext';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/services/api';
+import { API_CONFIG } from '@/config/api';
 
 export default function DealTracker() {
   const { id } = useParams();
-  const token = localStorage.getItem('agri_token');
-  const wsUrl = import.meta.env.VITE_WS_URL || `ws://localhost:8000/ws/negotiation`;
+  const wsUrl = import.meta.env.VITE_WS_URL || `${API_CONFIG.WS_URL}/negotiation${id ? `?negotiation_id=${encodeURIComponent(id)}` : ''}`;
   const { isConnected, lastMessage } = useWebSocket(wsUrl);
   const { addNotification } = useNotification();
 
@@ -40,7 +40,8 @@ export default function DealTracker() {
   const [executionState, setExecutionState] = useState('AGREEMENT');
 
   useEffect(() => {
-    if (lastMessage && lastMessage.type) {
+    const evtType = lastMessage?.event || lastMessage?.type;
+    if (evtType) {
       // Listen for Logistics Redis Stream events
       const logisticsEvents = [
         'WAREHOUSE_RESERVED',
@@ -50,9 +51,9 @@ export default function DealTracker() {
         'PAYMENT_RELEASED'
       ];
       
-      if (logisticsEvents.includes(lastMessage.type)) {
-        setExecutionState(lastMessage.type);
-        addNotification('info', `Logistics Update: ${lastMessage.type.replace('_', ' ')}`);
+      if (logisticsEvents.includes(evtType)) {
+        setExecutionState(evtType);
+        addNotification('info', `Logistics Update: ${evtType.replace('_', ' ')}`);
       }
     }
   }, [lastMessage, addNotification]);

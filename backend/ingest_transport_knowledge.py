@@ -78,7 +78,7 @@ async def main():
     print(f"Connected to Client: {rag.client.__class__.__name__}")
 
     tk_col = rag.collections.get("transport_knowledge")
-    sm_col = rag.collections.get("reflection_memory")  # We reuse reflection_memory for strategy
+    sm_col = rag.collections.get("negotiation_memory") or rag.collections.get("reflection_memory")
     
     if not tk_col or not sm_col:
         print("Failed to access required collections!")

@@ -1354,7 +1354,7 @@ async def dynamic_routing_node(state: NegotiationState) -> Dict[str, Any]:
         
         async def get_warehouse_bid(agent):
             context = {
-                "crop": state.get("crop"),
+                "crop": state.get("crop") or "Produce",
                 "quantity": state.get("quantity"),
                 "buyer_loc": buyer_loc,
                 "spoilage_days": spoilage_days,
@@ -1379,7 +1379,7 @@ async def dynamic_routing_node(state: NegotiationState) -> Dict[str, Any]:
 
         async def get_processor_bid(agent):
             context = {
-                "crop": state.get("crop"),
+                "crop": state.get("crop") or "Soybean",
                 "quantity": state.get("quantity"),
                 "location": state.get("location", "Maharashtra"),
                 "market_price": state.get("market_price", state.get("min_price", 10.0)),
@@ -1391,7 +1391,13 @@ async def dynamic_routing_node(state: NegotiationState) -> Dict[str, Any]:
         p_tasks = [get_processor_bid(p) for p in processors]
         p_bids = await asyncio.gather(*p_tasks)
         if p_bids:
-            best_processor = max(p_bids, key=lambda x: x.get("salvage_bid", 0.0))
+            best_processor = min(
+                p_bids,
+                key=lambda x: (
+                    0 if x.get("is_valid", True) else 1,
+                    float(x.get("score", x.get("processing_fee", x.get("fee_per_kg", x.get("salvage_bid", 0.0))))),
+                ),
+            )
             logs.append(f"🏭 [Processor] {len(p_bids)} processor quotes evaluated. Selected {best_processor.get('name', 'AgriProcessor')} for value-addition. Reason: {best_processor.get('reason', 'Processing agreement secured')}")
             deal["processor_option"] = best_processor
 
@@ -1710,9 +1716,10 @@ async def _generate_recommendation(state: NegotiationState, deal: Optional[Dict]
             f"Total value: \u20b9{round(final_price * state['quantity'], 2)}. Confirm logistics and proceed to invoicing."
         )
     elif deal and deal.get("type") == "PROCESSING":
+        proc_price = deal.get("price", final_price)
         return (
-            f"Direct sale or cold warehouse storage recommended for {state['crop']}. "
-            f"Preserve crop quality and re-engage certified APMC buyers."
+            f"Processing route activated for {state['crop']} at \u20b9{proc_price}/kg. "
+            f"Coordinate with FPO / certified agro-processor to secure value-addition terms."
         )
     elif deal and deal.get("type") == "STORAGE":
         return (
@@ -1756,7 +1763,11 @@ async def escalated_processing_node(state: NegotiationState) -> Dict[str, Any]:
     }
     
     bid_result = await processor.generate_salvage_bid(context)
-    logs.append(f"🏭 [Processor] Received salvage bid from {bid_result['name']}: {bid_result['decision']} at ₹{bid_result['bid']}/kg. Reason: {bid_result['reason']}")
+    unit_rate = bid_result.get("bid", bid_result.get("fee_per_kg", 0.0))
+    logs.append(
+        f"🏭 [Processor] Received salvage bid from {bid_result.get('name', 'AgriProcessor')}: "
+        f"{bid_result.get('decision', 'CONFIRMED')} at ₹{unit_rate}/kg. Reason: {bid_result.get('reason', '')}"
+    )
     
     deal = state.get("deal") or {}
     deal["processor_salvage"] = bid_result

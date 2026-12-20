@@ -1,4 +1,5 @@
 import json
+import logging
 from copy import deepcopy
 from uuid import uuid4
 import asyncio
@@ -8,6 +9,8 @@ from sqlalchemy import select
 from backend.db.session import AsyncSessionLocal, engine, Base, _run_async
 from backend.db.models.schema import *
 from backend.db.models.transport_agent_models import *
+
+logger = logging.getLogger("backend.repositories.database_repo")
 
 class Database:
     @classmethod
@@ -282,8 +285,8 @@ class Database:
                     return res
         except ValueError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"deduct_produce_inventory_async failed for {produce_id}: {exc}")
         return None
     @classmethod
     async def create_booking_async(cls, booking: dict):
@@ -369,12 +372,13 @@ class Database:
     @classmethod
     async def update_booking_async(cls, booking_id: str, payload: dict):
         async with AsyncSessionLocal() as session:
-            async with AsyncSessionLocal() as session:
-                db_booking = await session.get(DBBooking, booking_id)
-                if db_booking:
-                    if "status" in payload: db_booking.status = payload["status"]
-                    if "updated_at" in payload: db_booking.updated_at = payload["updated_at"]
-    @classmethod
+            db_booking = await session.get(DBBooking, booking_id)
+            if db_booking:
+                if "status" in payload:
+                    db_booking.status = payload["status"]
+                if "updated_at" in payload:
+                    db_booking.updated_at = payload["updated_at"]
+                await session.commit()
     @classmethod
     async def create_negotiation_async(cls, payload: dict) -> dict:
         p = deepcopy(payload)
@@ -425,9 +429,10 @@ class Database:
                 db_neg.processor_plan = p.get("processor_plan")
                 db_neg.end_to_end_deal = p.get("end_to_end_deal")
                 db_neg.contract_hash = p.get("contract_hash")
+                db_neg.idempotency_key = p.get("idempotency_key")
                 await session.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"create_negotiation_async DB persistence failed for {neg_id}: {exc}", exc_info=True)
         Database.negotiations[neg_id] = p
         return p
     @classmethod
@@ -466,14 +471,32 @@ class Database:
                         "market_offers": db_neg.market_offers or [],
                         "selected_buyer": db_neg.selected_buyer or {},
                         "signatures": db_neg.signatures or {},
-                        "warehouse_plan": getattr(db_neg, "warehouse_plan", None),
-                        "processor_plan": getattr(db_neg, "processor_plan", None),
                         "end_to_end_deal": getattr(db_neg, "end_to_end_deal", None),
-                        "contract_hash": getattr(db_neg, "contract_hash", None)
+                        "contract_hash": getattr(db_neg, "contract_hash", None),
+                        "idempotency_key": getattr(db_neg, "idempotency_key", None),
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"get_negotiation_async DB read failed for {neg_id}: {exc}")
         return Database.negotiations.get(neg_id)
+
+    @classmethod
+    async def get_negotiation_by_idempotency_key_async(cls, idempotency_key: str) -> dict | None:
+        if not idempotency_key:
+            return None
+        try:
+            async with AsyncSessionLocal() as session:
+                res = await session.execute(
+                    select(DBNegotiation).where(DBNegotiation.idempotency_key == idempotency_key)
+                )
+                row = res.scalars().first()
+                if row:
+                    return await cls.get_negotiation_async(row.negotiation_id)
+        except Exception as exc:
+            logger.warning(f"get_negotiation_by_idempotency_key_async failed: {exc}")
+        for neg in Database.negotiations.values():
+            if neg.get("idempotency_key") == idempotency_key:
+                return neg
+        return None
 
     @classmethod
     async def list_negotiations_async(cls, limit: int = 50) -> list:
@@ -513,8 +536,8 @@ class Database:
                         "contract_hash": getattr(r, "contract_hash", None),
                         "created_at": getattr(r, "created_at", None) or datetime.now(timezone.utc).isoformat()
                     } for r in rows]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"list_negotiations_async DB read failed: {exc}")
         negs = list(Database.negotiations.values())
         for n in negs:
             if not n.get("created_at"):
@@ -548,18 +571,6 @@ class Database:
                         import json
                         tp = json.dumps(tp)
                     db_neg.transport_plan = tp
-                if "warehouse_plan" in payload:
-                    wp = payload["warehouse_plan"]
-                    if isinstance(wp, dict):
-                        import json
-                        wp = json.dumps(wp)
-                    db_neg.warehouse_plan = wp
-                if "processor_plan" in payload:
-                    pp = payload["processor_plan"]
-                    if isinstance(pp, dict):
-                        import json
-                        pp = json.dumps(pp)
-                    db_neg.processor_plan = pp
                 if "peer_node" in payload: db_neg.peer_node = payload["peer_node"]
                 if "logs" in payload: db_neg.logs = payload["logs"]
                 if "market_offers" in payload: db_neg.market_offers = payload["market_offers"]
@@ -569,9 +580,10 @@ class Database:
                 if "processor_plan" in payload: db_neg.processor_plan = payload["processor_plan"]
                 if "end_to_end_deal" in payload: db_neg.end_to_end_deal = payload["end_to_end_deal"]
                 if "contract_hash" in payload: db_neg.contract_hash = payload["contract_hash"]
+                if "idempotency_key" in payload: db_neg.idempotency_key = payload["idempotency_key"]
                 await session.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"update_negotiation_async DB persistence failed for {neg_id}: {exc}", exc_info=True)
         if neg_id in Database.negotiations:
             Database.negotiations[neg_id].update(payload)
         else:
@@ -597,8 +609,8 @@ class Database:
                 )
                 session.add(db_offer)
                 await session.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"append_offer_async failed for {negotiation_id}: {exc}")
         Database.offers[p["id"]] = p
         return p
     @classmethod
@@ -622,8 +634,8 @@ class Database:
                         "quantity": r.quantity,
                         "message": r.message
                     } for r in rows]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"get_offers_for_negotiation_async failed for {negotiation_id}: {exc}")
         mem_offers = [o for o in Database.offers.values() if o.get("negotiation_id") == negotiation_id]
         mem_offers.sort(key=lambda x: x.get("round", 0))
         return mem_offers
@@ -645,8 +657,8 @@ class Database:
                 )
                 session.add(db_contract)
                 await session.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"create_contract_async failed: {exc}")
         Database.contracts[p["id"]] = p
         return p
     @classmethod
@@ -700,8 +712,8 @@ class Database:
                 )
                 session.add(db_history)
                 await session.commit()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"add_history_async failed for user {user_id}: {exc}")
         if user_id not in Database.history:
             Database.history[user_id] = []
         Database.history[user_id].append(entry)
@@ -733,7 +745,8 @@ class Database:
                     if r.data:
                         try:
                             item = json.loads(r.data)
-                        except Exception:
+                        except Exception as parse_err:
+                            logger.warning(f"Invalid history JSON for negotiation {r.negotiation_id}: {parse_err}")
                             item = None
                     if not item:
                         item = {
@@ -805,7 +818,7 @@ class Database:
                             "created_at": getattr(n, "created_at", None) or datetime.now(timezone.utc).isoformat()
                         })
         except Exception as e:
-            print("Error fetching history async:", e)
+            logger.warning(f"get_history_async failed for user {user_id}: {e}")
 
         def _get_sort_key(item):
             ts = item.get("created_at") or item.get("timestamp") or 0
@@ -814,7 +827,8 @@ class Database:
             try:
                 import datetime
                 return datetime.datetime.fromisoformat(str(ts).replace('Z', '+00:00')).timestamp()
-            except Exception:
+            except Exception as ts_err:
+                logger.debug(f"Invalid history timestamp '{ts}': {ts_err}")
                 return 0
 
         if results:
@@ -840,7 +854,7 @@ class Database:
         try:
             return _run_async(_get())
         except Exception as e:
-            print("MSP PRICE EXCEPTION:", e)
+            logger.warning(f"get_msp_price failed for {crop}: {e}")
             return None
     @classmethod
     def get_market_mappings(cls, district: str) -> list:
@@ -852,7 +866,8 @@ class Database:
                 return [{"district": r.district, "market_name": r.market_name, "state": r.state} for r in rows]
         try:
             return _run_async(_get())
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"get_market_mappings failed for {district}: {exc}")
             return []
     @classmethod
     def get_crop_quality_reference(cls, crop: str) -> list:
@@ -873,7 +888,8 @@ class Database:
                 } for r in rows]
         try:
             return _run_async(_get())
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"get_crop_quality_reference failed for {crop}: {exc}")
             return []
     @classmethod
     def get_seasonal_calendar(cls) -> list:
@@ -892,7 +908,8 @@ class Database:
                 } for r in rows]
         try:
             return _run_async(_get())
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"get_seasonal_calendar failed: {exc}")
             return []
     @classmethod
     def get_trust_score(cls, user_id: str) -> dict | None:
@@ -909,7 +926,8 @@ class Database:
                 }
         try:
             return _run_async(_get())
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"get_trust_score failed for {user_id}: {exc}")
             return None
     @classmethod
 
@@ -933,7 +951,8 @@ class Database:
                 } for r in rows]
         try:
             return _run_async(_get())
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"get_warehouse_list failed for {district}: {exc}")
             return []
     @classmethod
 
@@ -956,7 +975,8 @@ class Database:
                 } for r in rows]
         try:
             return _run_async(_get())
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"get_transporter_list failed for {current_location}: {exc}")
             return []
 
     @classmethod
@@ -1241,8 +1261,8 @@ class Database:
                         "created_at": r.created_at,
                         "updated_at": r.updated_at
                     } for r in rows]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"list_buyer_workflows_async failed: {exc}")
         workflows = list(Database.buyer_workflows.values())
         if buyer_id:
             workflows = [w for w in workflows if w.get("buyer_id") == buyer_id]

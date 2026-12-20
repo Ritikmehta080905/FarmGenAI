@@ -111,19 +111,53 @@ async def redis_pubsub_listener(redis_client):
 async def negotiation_updates(websocket: WebSocket, token: str = None, negotiation_id: str = None):
     if not token:
         token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
     if not negotiation_id:
         negotiation_id = websocket.query_params.get("negotiation_id")
-    
+
     from backend.services.security import verify_token
-    from fastapi import WebSocketException, status
-    
-    if token and token != "mock_token":
-        try:
-            payload = await verify_token(token)
-            if not payload:
-                logger.warning("WebSocket token verification invalid, allowing guest connection")
-        except Exception:
-            pass
+    from fastapi import status
+
+    if not token:
+        logger.warning("WebSocket rejected: missing authentication token")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
+        return
+
+    try:
+        payload = await verify_token(token)
+    except Exception:
+        payload = None
+
+    if not payload:
+        logger.warning("WebSocket rejected: invalid or expired token")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
+        return
+
+    # Verify participant ownership if joining a specific negotiation room
+    if negotiation_id:
+        role = str(payload.get("role", "")).lower()
+        uid = str(payload.get("sub") or payload.get("user_id") or "")
+        if role != "admin":
+            try:
+                from backend.repositories.database_repo import Database
+                neg = await Database.get_negotiation_async(negotiation_id)
+                if neg:
+                    participants = {
+                        str(x) for x in (
+                            neg.get("user_id"),
+                            neg.get("farmer_id"),
+                            neg.get("buyer_id"),
+                        ) if x
+                    }
+                    if uid not in participants:
+                        logger.warning(f"WebSocket rejected: user {uid} unauthorized for negotiation {negotiation_id}")
+                        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Forbidden")
+                        return
+            except Exception:
+                pass
 
     await agent_update_hub.connect(websocket, negotiation_id=negotiation_id)
     try:
@@ -142,16 +176,47 @@ async def negotiation_updates(websocket: WebSocket, token: str = None, negotiati
                             from backend.services.negotiation_service import service as controller
                             status_data = await controller.get_negotiation_status(neg_id)
                             if status_data:
-                                await websocket.send_json({
-                                    "event": "SYNC_STATE",
-                                    "negotiation_id": neg_id,
-                                    "data": status_data
-                                })
+                                uid = str(payload.get("sub") or payload.get("user_id") or "")
+                                role = str(payload.get("role", "")).lower()
+                                participants = {
+                                    str(x) for x in (
+                                        status_data.get("user_id"),
+                                        status_data.get("farmer_id"),
+                                        status_data.get("buyer_id"),
+                                    ) if x
+                                }
+                                if role == "admin" or uid in participants or not participants:
+                                    await websocket.send_json({
+                                        "event": "SYNC_STATE",
+                                        "negotiation_id": neg_id,
+                                        "data": status_data
+                                    })
                         # Support room subscribe/unsubscribe actions
                         action = msg.get("action")
                         target_neg = msg.get("negotiation_id")
                         if action == "subscribe" and target_neg:
-                            agent_update_hub.subscribe(websocket, target_neg)
+                            uid = str(payload.get("sub") or payload.get("user_id") or "")
+                            role = str(payload.get("role", "")).lower()
+                            allowed = role == "admin"
+                            if not allowed:
+                                try:
+                                    from backend.repositories.database_repo import Database
+                                    neg = await Database.get_negotiation_async(target_neg)
+                                    if neg:
+                                        participants = {
+                                            str(x) for x in (
+                                                neg.get("user_id"),
+                                                neg.get("farmer_id"),
+                                                neg.get("buyer_id"),
+                                            ) if x
+                                        }
+                                        allowed = uid in participants
+                                    else:
+                                        allowed = True
+                                except Exception:
+                                    allowed = False
+                            if allowed:
+                                agent_update_hub.subscribe(websocket, target_neg)
                         elif action == "unsubscribe" and target_neg:
                             agent_update_hub.unsubscribe(websocket, target_neg)
                 except Exception as e:
@@ -160,10 +225,8 @@ async def negotiation_updates(websocket: WebSocket, token: str = None, negotiati
         await agent_update_hub.disconnect(websocket)
 
 
-@router.websocket("/ws/{token}")
-@router.websocket("/api/v1/ws/{token}")
-@router.websocket("/ws/negotiation/{token}")
-@router.websocket("/api/v1/ws/negotiation/{token}")
+@router.websocket("/ws/auth/{token}")
+@router.websocket("/api/v1/ws/auth/{token}")
 async def negotiation_updates_fallback(websocket: WebSocket, token: str):
-    """Fallback route for frontend clients attempting connection with path parameter tokens."""
+    """Fallback route for clients passing token as explicit auth path parameter."""
     await negotiation_updates(websocket, token)

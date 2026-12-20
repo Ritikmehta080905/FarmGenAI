@@ -24,7 +24,8 @@ export const ENDPOINTS = {
     FEEDBACK: (id) => `/negotiations/${id}/feedback`
   },
   MARKET: {
-    PRICES: '/market/prices',
-    TRENDS: '/market/trends'
+    COMPARE: '/market-intelligence/compare',
+    PRICES: '/market-intelligence/price',
+    TRENDS: '/market-intelligence/insights'
   }
 };

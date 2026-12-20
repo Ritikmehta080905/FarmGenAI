@@ -26,6 +26,7 @@ except ImportError:
                 return fn
     pytest = DummyPytest()
 from backend.core.constants import validate_crop, CROP_MASTER, SUPPORTED_CROPS
+from backend.core.security import create_access_token
 from backend.services.price_prediction_service import predict_price_xgboost
 from backend.agents.graph_orchestrator import (
     validator_node, 
@@ -46,13 +47,14 @@ def test_rule_1_invalid_crop_rejected_http_400():
     assert "Unsupported crop" in msg
 
     # HTTP API check
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': 'usr_farmer_demo', 'role': 'farmer'})}"}
     payload = {
         "crop": "Mango",
         "quantity": 500,
         "min_price": 50.0,
         "farmer_name": "Test Farmer"
     }
-    r = requests.post(f"{BASE_URL}/negotiations/", json=payload)
+    r = requests.post(f"{BASE_URL}/negotiations/", json=payload, headers=headers)
     assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
     assert "Unsupported crop: 'Mango'" in r.text
     print("✅ TEST 1 PASSED: Invalid crop 'Mango' rejected with HTTP 400.")
@@ -68,12 +70,13 @@ def test_rule_2_valid_canonical_7_crops_accepted():
 
 def test_rule_3_price_and_quantity_deterministic_validation():
     """Verify quantity <= 0 or min_price <= 0 are rejected with HTTP 400."""
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': 'usr_farmer_demo', 'role': 'farmer'})}"}
     # Zero quantity
-    r1 = requests.post(f"{BASE_URL}/negotiations/", json={"crop": "Soybean", "quantity": 0, "min_price": 45.0})
+    r1 = requests.post(f"{BASE_URL}/negotiations/", json={"crop": "Soybean", "quantity": 0, "min_price": 45.0}, headers=headers)
     assert r1.status_code == 400
 
     # Zero / negative price
-    r2 = requests.post(f"{BASE_URL}/negotiations/", json={"crop": "Soybean", "quantity": 500, "min_price": -10.0})
+    r2 = requests.post(f"{BASE_URL}/negotiations/", json={"crop": "Soybean", "quantity": 500, "min_price": -10.0}, headers=headers)
     assert r2.status_code == 400
     print("✅ TEST 3 PASSED: Zero/negative quantity & price rejected deterministically with HTTP 400.")
 

@@ -174,7 +174,8 @@ class BudgetReservationTracker:
 
     async def reserve(self, branch_idx: int, amount: float) -> bool:
         async with self._lock:
-            if self.committed_budget + amount <= self.total_budget + 1e-6:
+            other_pending = sum(v for k, v in self.pending_commitments.items() if k != branch_idx)
+            if self.committed_budget + other_pending + amount <= self.total_budget + 1e-6:
                 self.pending_commitments[branch_idx] = amount
                 return True
             return False
@@ -1028,40 +1029,67 @@ class BuyerOrchestrationService:
                 # Commit budget in tracker
                 await budget_tracker.commit(winner.get("branch_index", 0), float(winner["total_landed_cost"]))
 
-                # 5a. Automatic Deal Finalization (Transaction ID & SHA-256 Digital Contract Hash)
-                txn_id = f"TXN-MH-2026-{uuid.uuid4().hex[:8].upper()}"
+                # 5a. Automatic Deal Finalization (Idempotency Check + HMAC-SHA256 Digital Contract Signature)
+                from backend.core.security import sign_contract_payload
                 idempotency_key = hashlib.sha256(
                     f"{neg_id}:{winner.get('seller_id')}:{winner['final_price']}:{winner['executable_quantity']}".encode()
                 ).hexdigest()
-                raw_hash_input = f"{txn_id}:{norm_crop}:{winner['executable_quantity']}:{winner['final_price']}:{datetime.now(timezone.utc).isoformat()}"
-                contract_hash = "0x" + hashlib.sha256(raw_hash_input.encode()).hexdigest()
+                existing_by_key = await Database.get_negotiation_by_idempotency_key_async(idempotency_key)
+                if existing_by_key and isinstance(existing_by_key.get("end_to_end_deal"), dict):
+                    txn_record = existing_by_key["end_to_end_deal"]
+                    txn_id = txn_record.get("transaction_id") or f"TXN-MH-2026-{uuid.uuid4().hex[:8].upper()}"
+                    contract_hash = existing_by_key.get("contract_hash") or txn_record.get("contract_hash") or ""
+                    contract_signature = txn_record.get("contract_signature") or ""
+                    winner["transaction_id"] = txn_id
+                    winner["contract_hash"] = contract_hash
+                    winner["contract_signature"] = contract_signature
+                    winner["idempotency_key"] = idempotency_key
+                    winner["transaction_record"] = txn_record
+                else:
+                    txn_id = f"TXN-MH-2026-{uuid.uuid4().hex[:8].upper()}"
+                    signed_at = datetime.now(timezone.utc).isoformat()
+                    contract_payload = {
+                        "transaction_id": txn_id,
+                        "negotiation_id": neg_id or f"neg_{uuid.uuid4().hex[:8]}",
+                        "crop": norm_crop,
+                        "quantity": winner["executable_quantity"],
+                        "final_price": winner["final_price"],
+                        "seller_name": winner["seller_name"],
+                        "buyer_name": requirement.get("buyer_name", "Procurement Buyer"),
+                        "signed_at": signed_at,
+                    }
+                    raw_hash, contract_signature = sign_contract_payload(contract_payload)
+                    contract_hash = "0x" + raw_hash
 
-                txn_record = {
-                    "transaction_id": txn_id,
-                    "negotiation_id": neg_id or f"neg_{uuid.uuid4().hex[:8]}",
-                    "status": "COMPLETED",
-                    "crop": norm_crop,
-                    "quantity": winner["executable_quantity"],
-                    "requested_quantity": req_qty,
-                    "allocated_quantity": allocated_qty,
-                    "remaining_quantity": remaining_qty,
-                    "final_price": winner["final_price"],
-                    "freight_per_kg": winner["freight_per_kg"],
-                    "apmc_cess_per_kg": winner["apmc_cess_per_kg"],
-                    "landed_cost_per_kg": winner["landed_cost_per_kg"],
-                    "total_value": round(float(winner["final_price"]) * float(winner["executable_quantity"]), 2),
-                    "total_landed_cost": winner["total_landed_cost"],
-                    "contract_hash": contract_hash,
-                    "idempotency_key": idempotency_key,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "framework": "Maharashtra APMC Model Act Compliant Electronic Trade",
-                    "seller_name": winner["seller_name"],
-                    "buyer_name": requirement.get("buyer_name", "Procurement Buyer"),
-                }
-                winner["transaction_id"] = txn_id
-                winner["contract_hash"] = contract_hash
-                winner["idempotency_key"] = idempotency_key
-                winner["transaction_record"] = txn_record
+                    txn_record = {
+                        "transaction_id": txn_id,
+                        "negotiation_id": contract_payload["negotiation_id"],
+                        "status": "COMPLETED",
+                        "crop": norm_crop,
+                        "quantity": winner["executable_quantity"],
+                        "requested_quantity": req_qty,
+                        "allocated_quantity": allocated_qty,
+                        "remaining_quantity": remaining_qty,
+                        "final_price": winner["final_price"],
+                        "freight_per_kg": winner["freight_per_kg"],
+                        "apmc_cess_per_kg": winner["apmc_cess_per_kg"],
+                        "landed_cost_per_kg": winner["landed_cost_per_kg"],
+                        "total_value": round(float(winner["final_price"]) * float(winner["executable_quantity"]), 2),
+                        "total_landed_cost": winner["total_landed_cost"],
+                        "contract_hash": contract_hash,
+                        "contract_signature": contract_signature,
+                        "contract_data": contract_payload,
+                        "idempotency_key": idempotency_key,
+                        "created_at": signed_at,
+                        "framework": "Maharashtra APMC Model Act Compliant Electronic Trade",
+                        "seller_name": winner["seller_name"],
+                        "buyer_name": requirement.get("buyer_name", "Procurement Buyer"),
+                    }
+                    winner["transaction_id"] = txn_id
+                    winner["contract_hash"] = contract_hash
+                    winner["contract_signature"] = contract_signature
+                    winner["idempotency_key"] = idempotency_key
+                    winner["transaction_record"] = txn_record
 
                 # Persist in Database history
                 user_id = requirement.get("user_id") or requirement.get("buyer_id")
@@ -1093,6 +1121,7 @@ class BuyerOrchestrationService:
                             "transaction_id": txn_id,
                             "contract_hash": contract_hash,
                             "idempotency_key": idempotency_key,
+                            "end_to_end_deal": txn_record,
                         })
                     except Exception as e:
                         logger.debug(f"Negotiation status update: {e}")
@@ -1206,11 +1235,20 @@ class BuyerOrchestrationService:
         processor_assignment = None
 
         # 1. Transport Evaluation
+        explicit_no_transport = (
+            requirement.get("need_transport") is False
+            or str(requirement.get("delivery_option", "")).lower() == "seller_delivery"
+        )
         needs_transport = (
-            (selected_services.get("transport", False) if has_sel_srv else False) or
-            requirement.get("need_transport", False) or
-            workflow_mode in ("TRANSPORT_ONLY", "FULL_SUPPLY_CHAIN", "MULTI_AGENT") or
-            requirement.get("delivery_option") in ("buyer_pickup", "need_transport")
+            (selected_services.get("transport", False) if has_sel_srv else False)
+            or requirement.get("need_transport") is True
+            or workflow_mode == "TRANSPORT_ONLY"
+            or requirement.get("delivery_option") in ("buyer_pickup", "need_transport")
+            or (
+                workflow_mode in ("FULL_SUPPLY_CHAIN", "MULTI_AGENT")
+                and not explicit_no_transport
+                and not has_sel_srv
+            )
         )
         if needs_transport and ("TRANSPORT" in permitted_agents or workflow_mode in ("TRANSPORT_ONLY", "MULTI_AGENT") or (has_sel_srv and selected_services.get("transport"))):
             if "TRANSPORT" not in required_agents:
@@ -1424,8 +1462,24 @@ class BuyerOrchestrationService:
             "workflow_mode": workflow_mode,
             "permitted_agents": permitted_agents,
             "required_agents": required_agents,
-            "transport_assignment": transport_assignment if transport_assignment is not None else (sci_result.get("best_option", {}).get("selected_vehicle") if sci_result and sci_result.get("best_option") else None),
-            "warehouse_assignment": warehouse_assignment if warehouse_assignment is not None else (sci_result.get("best_option", {}).get("selected_warehouse") if sci_result and sci_result.get("best_option") else None),
+            "transport_assignment": (
+                transport_assignment
+                if transport_assignment is not None
+                else (
+                    sci_result.get("best_option", {}).get("selected_vehicle")
+                    if "TRANSPORT" in required_agents and sci_result and sci_result.get("best_option")
+                    else None
+                )
+            ),
+            "warehouse_assignment": (
+                warehouse_assignment
+                if warehouse_assignment is not None
+                else (
+                    sci_result.get("best_option", {}).get("selected_warehouse")
+                    if "WAREHOUSE" in required_agents and sci_result and sci_result.get("best_option")
+                    else None
+                )
+            ),
             "processor_assignment": processor_assignment,
             "supply_chain_intelligence": sci_result,
             "negotiation_memory": memory_strategy,

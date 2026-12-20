@@ -43,7 +43,7 @@ def route_after_recommendation(state: TransportAgentState) -> str:
 
 
 def build_transport_agent_graph():
-    """Build and compile the 11-node Transport Agent LangGraph workflow."""
+    """Build and compile the 12-node Transport Agent LangGraph workflow."""
     builder = StateGraph(TransportAgentState)
 
     # 1. Add nodes

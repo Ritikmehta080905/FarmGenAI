@@ -1,0 +1,64 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        { "expr": "rate(http_requests_total[1m])", "legendFormat": "{{method}} {{handler}}" }
+      ],
+      "title": "FastAPI HTTP Request Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "targets": [
+        { "expr": "farmgenai_negotiations_started_total", "legendFormat": "Started ({{workflow_mode}})" },
+        { "expr": "farmgenai_deals_finalized_total", "legendFormat": "Deals ({{status}})" },
+        { "expr": "farmgenai_contracts_signed_total", "legendFormat": "Contracts (dry_run={{is_dry_run}})" }
+      ],
+      "title": "Negotiation & Contract Throughput",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "targets": [
+        { "expr": "farmgenai_llm_requests_total", "legendFormat": "{{provider}} ({{outcome}})" }
+      ],
+      "title": "LLM Provider Routing & Outcomes",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "targets": [
+        { "expr": "farmgenai_worker_jobs_total", "legendFormat": "Worker ({{outcome}})" }
+      ],
+      "title": "Agent Worker Jobs & DLQ",
+      "type": "timeseries"
+    }
+  ],
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["farmgenai", "supply-chain"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "FarmGenAI Platform Overview",
+  "uid": "farmgenai-overview",
+  "version": 1
+}

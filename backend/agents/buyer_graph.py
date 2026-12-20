@@ -190,10 +190,36 @@ async def market_intelligence_node(state: BuyerOrchestrationGraphState) -> Dict[
                 runtime_facts["min_price"] = m_ctx.current_market.min_price
                 runtime_facts["max_price"] = m_ctx.current_market.max_price
             if hasattr(m_ctx, "ml_forecast") and m_ctx.ml_forecast:
-                ml_forecast["predicted_price"] = m_ctx.ml_forecast.predicted_price
-                ml_forecast["trend"] = m_ctx.ml_forecast.trend
-            if hasattr(m_ctx, "rag_summary") and m_ctx.rag_summary:
-                rag_knowledge["content"] = m_ctx.rag_summary.content
+                pred_p = getattr(m_ctx.ml_forecast, "predicted_modal_price", None)
+                if pred_p is None:
+                    pred_p = getattr(m_ctx.ml_forecast, "predicted_price", None)
+                ml_forecast["predicted_price"] = pred_p
+                ml_forecast["predicted_modal_price"] = pred_p
+                explicit_trend = getattr(m_ctx.ml_forecast, "trend", None)
+                if explicit_trend:
+                    ml_forecast["trend"] = explicit_trend
+                elif pred_p is not None and runtime_facts.get("modal_price"):
+                    cur_p = float(runtime_facts["modal_price"])
+                    if float(pred_p) > cur_p * 1.02:
+                        ml_forecast["trend"] = "BULLISH"
+                    elif float(pred_p) < cur_p * 0.98:
+                        ml_forecast["trend"] = "BEARISH"
+                    else:
+                        ml_forecast["trend"] = "STABLE"
+            b_rag = getattr(m_ctx, "buyer_rag", None) or getattr(m_ctx, "rag_summary", None)
+            if b_rag:
+                if getattr(b_rag, "content", None):
+                    rag_knowledge["content"] = b_rag.content
+                else:
+                    rag_parts = list(getattr(b_rag, "relevant_knowledge", []) or [])
+                    for fld in ("quality_context", "procurement_context", "government_rules_context", "negotiation_memory_context"):
+                        val = getattr(b_rag, fld, "")
+                        if val:
+                            rag_parts.append(val)
+                    if rag_parts:
+                        rag_knowledge["content"] = " | ".join(rag_parts)
+                    rag_knowledge["domains"] = getattr(b_rag, "knowledge_domains", [])
+                    rag_knowledge["is_available"] = bool(getattr(b_rag, "is_available", False))
         except Exception as e:
             logger.debug(f"Market context service note: {e}")
 

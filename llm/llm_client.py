@@ -26,7 +26,7 @@ except ImportError:
 logger = logging.getLogger("LLMClient")
 
 OLLAMA_URL: str = os.getenv("OLLAMA_URL", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"))
-OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
+OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b")
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "ollama").lower()
@@ -109,7 +109,7 @@ class LLMClient:
                 logger.debug(f"Groq model {model_name} failed: {e}")
         return None
 
-    def _generate_ollama(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> str | None:
+    def _generate_ollama(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 350) -> str | None:
         try:
             url = f"{self.ollama_url}/api/generate"
             payload = {
@@ -118,10 +118,10 @@ class LLMClient:
                 "stream": False,
                 "options": {
                     "temperature": temperature,
-                    "num_predict": min(max_tokens, 120),
+                    "num_predict": min(max(max_tokens, 120), 800),
                 }
             }
-            response = requests.post(url, json=payload, timeout=12)
+            response = requests.post(url, json=payload, timeout=25)
             if response.status_code == 200:
                 text = response.json().get("response", "")
                 if text and len(text.strip()) > 0:
@@ -138,28 +138,43 @@ class LLMClient:
             return None
 
         # Build order based on LLM_PROVIDER
-        prov = (self.provider or "").lower()
+        prov = (self.provider or os.getenv("LLM_PROVIDER", "ollama")).lower()
         if prov == "gemini":
             order = ["gemini", "groq", "ollama"]
         elif prov == "groq":
             order = ["groq", "gemini", "ollama"]
+        elif prov in ("ollama", "local"):
+            order = ["ollama", "gemini", "groq"]
         else:
-            order = ["gemini", "groq", "ollama"]  # Default cloud priority for hosted runs
+            order = ["gemini", "groq", "ollama"]  # Default cloud priority when explicitly unknown
+
+        try:
+            from backend.core.metrics import LLM_REQUESTS
+        except Exception:
+            LLM_REQUESTS = None
 
         for p in order:
             if p == "gemini":
                 res = self._generate_gemini(prompt)
                 if res:
+                    if LLM_REQUESTS:
+                        LLM_REQUESTS.labels(provider="gemini", outcome="success").inc()
                     return res
             elif p == "groq":
                 res = self._generate_groq(prompt, temperature=temperature, max_tokens=max_tokens)
                 if res:
+                    if LLM_REQUESTS:
+                        LLM_REQUESTS.labels(provider="groq", outcome="success").inc()
                     return res
             elif p == "ollama":
                 res = self._generate_ollama(prompt, model, temperature, max_tokens)
                 if res:
+                    if LLM_REQUESTS:
+                        LLM_REQUESTS.labels(provider="ollama", outcome="success").inc()
                     return res
 
+        if LLM_REQUESTS:
+            LLM_REQUESTS.labels(provider=prov or "none", outcome="fallback").inc()
         return None
 
     # Backward compatibility aliases
@@ -271,14 +286,19 @@ Respond STRICTLY in JSON:
     def get_langchain_llm(self, temperature: float = 0.4):
         """
         Returns a LangChain-compatible chat model for use in LangGraph nodes.
-        Priority: Gemini (Cloud, if provider is gemini) or ChatOllama (Local) → Fallback
+        Supports provider-specific routing for Ollama, Gemini, and Groq (if langchain_groq installed).
         """
+        prov = (self.provider or os.getenv("LLM_PROVIDER", "ollama")).lower()
+
         # Strict Ollama mode
-        if self.provider == "ollama":
+        if prov in ("ollama", "local"):
             try:
                 from langchain_ollama import ChatOllama
+                model_name = self.ollama_model
+                if model_name == "qwen2:0.5b":
+                    model_name = "qwen2.5:0.5b"
                 return ChatOllama(
-                    model=self.ollama_model,
+                    model=model_name,
                     base_url=self.ollama_url,
                     temperature=temperature,
                 )
@@ -286,8 +306,20 @@ Respond STRICTLY in JSON:
                 pass
             return None
 
-        # If Gemini is configured as provider
-        if self.provider == "gemini" and self.gemini_key:
+        # Groq provider (when explicitly configured and langchain_groq is available)
+        if prov == "groq" and self.groq_key:
+            try:
+                from langchain_groq import ChatGroq
+                return ChatGroq(
+                    model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    api_key=self.groq_key,
+                    temperature=temperature,
+                )
+            except Exception:
+                pass
+
+        # Gemini provider
+        if prov == "gemini" and self.gemini_key:
             try:
                 from langchain_google_genai import ChatGoogleGenerativeAI
                 return ChatGoogleGenerativeAI(
@@ -306,7 +338,7 @@ Respond STRICTLY in JSON:
                 except Exception:
                     pass
 
-        # 1. Try Ollama (Local Primary)
+        # Fallback: Local Ollama
         try:
             from langchain_ollama import ChatOllama
             llm = ChatOllama(

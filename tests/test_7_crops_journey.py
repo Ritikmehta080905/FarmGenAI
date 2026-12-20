@@ -384,8 +384,8 @@ def test_all_7_crops_unit_consistency():
         norm_benchmark_kg = raw_benchmark / 100.0 if unit == "per_quintal" else raw_benchmark
 
         if crop_name == "Sugarcane":
-            assert raw_benchmark == 315.0
-            assert norm_benchmark_kg == 3.15, f"Sugarcane normalized benchmark must be 3.15 INR/kg, got {norm_benchmark_kg}"
+            assert raw_benchmark == 340.0
+            assert norm_benchmark_kg == 3.40, f"Sugarcane normalized benchmark must be 3.40 INR/kg, got {norm_benchmark_kg}"
 
         # ML XGBoost Forecast Check
         ml_res = predict_price_xgboost(
@@ -433,13 +433,13 @@ def test_sugarcane_boundary_unit_pipeline_assertion():
     """
     # Boundary 1: Raw statutory benchmark
     raw_stat = STATUTORY_BENCHMARKS["Sugarcane"]
-    assert raw_stat["benchmark"] == 315.0
+    assert raw_stat["benchmark"] == 340.0
     assert raw_stat["unit"] == "per_quintal"
 
     # Boundary 2: Normalization
     normalized_benchmark = raw_stat["benchmark"] / 100.0
     unit_boundary_2 = "INR_PER_KG"
-    assert normalized_benchmark == 3.15
+    assert normalized_benchmark == 3.40
     assert unit_boundary_2 == "INR_PER_KG"
 
     # Boundary 3: Model Prediction

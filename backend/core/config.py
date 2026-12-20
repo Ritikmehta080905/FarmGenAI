@@ -1,5 +1,7 @@
 """Central runtime settings. Values are read from environment / .env file."""
 
+import os
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -8,10 +10,14 @@ class Settings(BaseSettings):
 
     # ── LLM (Ollama Primary / Gemini Fallback) ──────────────────────
     ENABLE_LLM: bool = True
-    OLLAMA_URL: str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "qwen2:0.5b"
+    LLM_PROVIDER: str = "ollama"
+    OLLAMA_URL: str = Field(
+        default_factory=lambda: os.getenv("OLLAMA_URL") or os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
+    )
+    OLLAMA_MODEL: str = "qwen2.5:0.5b"
     GEMINI_API_KEY: str = ""
-    DEFAULT_LLM_MODEL: str = "qwen2:0.5b"
+    GROQ_API_KEY: str = ""
+    DEFAULT_LLM_MODEL: str = "qwen2.5:0.5b"
 
     # ── Server ───────────────────────────────────────────────────────
     API_HOST: str = "0.0.0.0"

@@ -155,8 +155,10 @@ def compute_match_breakdown_sync(listing: Dict, requirement: Dict, buyer_user: O
     avail_qty = float(listing.get("quantity") or 0)
     req_qty = float(requirement.get("quantity") or 0)
     if req_qty > 0 and avail_qty > 0:
-        ratio = min(avail_qty, req_qty) / max(avail_qty, req_qty)
-        q_score = ratio * 20.0
+        if avail_qty >= req_qty:
+            q_score = 20.0
+        else:
+            q_score = (avail_qty / req_qty) * 20.0
     breakdown["quantity_fulfillment"] = round(q_score, 2)
 
     # 3. Distance (15 pts)
@@ -207,10 +209,13 @@ def compute_match_breakdown_sync(listing: Dict, requirement: Dict, buyer_user: O
     est_transport_cost = (dist * 3.0 * req_qty) / 1000.0
     raw_budget = requirement.get("budget")
     budget = float(raw_budget if raw_budget is not None else (target_price * req_qty))
-    tr_score = 5.0
-    if budget > 0:
-        transport_ratio = min(est_transport_cost / budget, 1.0)
-        tr_score = (1.0 - transport_ratio) * 5.0
+    if dist > MAX_MATCH_DISTANCE_KM:
+        tr_score = 0.0
+    else:
+        tr_score = 5.0
+        if budget > 0:
+            transport_ratio = min(est_transport_cost / budget, 1.0)
+            tr_score = (1.0 - transport_ratio) * 5.0
     breakdown["transport_efficiency"] = round(tr_score, 2)
 
     # 8. Storage Cost Efficiency (5 pts)

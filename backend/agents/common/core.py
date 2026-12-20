@@ -78,7 +78,7 @@ class BaseAgent(ABC):
         logs.append(f"🤖 [{self.stakeholder_type}] Agent activated.")
         
         prompt = await self.build_prompt(state)
-        response = await asyncio.to_thread(llm_client.generate, prompt, max_tokens=300)
+        response = await asyncio.to_thread(llm_client.generate, prompt, max_tokens=600)
         
         updates = await self.process_response(response, state)
         

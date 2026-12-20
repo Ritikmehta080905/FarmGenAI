@@ -590,12 +590,23 @@ class NegotiationService:
         negotiation_payload["offers"] = initial_offers
         await self.db_repo.create_negotiation_async(negotiation_payload)
         self.active_negotiations[negotiation_id] = negotiation_payload
+        try:
+            from backend.core.metrics import NEGOTIATIONS_STARTED
+            NEGOTIATIONS_STARTED.labels(workflow_mode=str(payload.get("workflow_mode", "FULL_SUPPLY_CHAIN"))).inc()
+        except Exception:
+            pass
 
         # Initial opening offer
         await self.db_repo.append_offer_async(
             negotiation_id,
             initial_offers[0]
         )
+
+        # If sync=True is requested, await completion without dispatching duplicate stream jobs
+        if payload.get("sync") is True:
+            return await self._run_negotiation_workflow(
+                negotiation_id, manager, transporter, payload, scenario, farmer_row, produce_row, selected_offer, market_offers, farmer, live_event_callback
+            )
 
         # Check if distributed worker execution is active or requested
         use_worker = bool(payload.get("use_worker") or payload.get("dispatch_mode") == "worker")
@@ -606,24 +617,18 @@ class NegotiationService:
             from backend.core.redis import redis_manager
             if redis_manager.client:
                 active_worker_detected = await redis_manager.has_active_stream_workers()
-                stream_job_id = await redis_manager.enqueue_negotiation_job(negotiation_id, payload)
-                if stream_job_id:
-                    negotiation_payload["stream_job_id"] = stream_job_id
-                    negotiation_payload["dispatched_to_stream"] = True
-                    await self.db_repo.update_negotiation_async(negotiation_id, {"stream_job_id": stream_job_id})
+                if active_worker_detected or use_worker:
+                    stream_job_id = await redis_manager.enqueue_negotiation_job(negotiation_id, payload)
+                    if stream_job_id:
+                        negotiation_payload["stream_job_id"] = stream_job_id
+                        negotiation_payload["dispatched_to_stream"] = True
+                        await self.db_repo.update_negotiation_async(negotiation_id, {"stream_job_id": stream_job_id})
         except Exception as e:
             logger.warning(f"Redis stream dispatch note for {negotiation_id}: {e}")
 
-        # If sync=True is requested, await completion (used for CLI scripts / unit tests)
-        if payload.get("sync") is True:
-            return await self._run_negotiation_workflow(
-                negotiation_id, manager, transporter, payload, scenario, farmer_row, produce_row, selected_offer, market_offers, farmer, live_event_callback
-            )
-
         # Execution routing:
-        # If an active worker is detected or use_worker was requested and job was enqueued,
-        # let agent_worker.py process the job.
-        # Otherwise, run in-process background task via asyncio.create_task.
+        # If dispatched to Redis stream for an active/requested worker, let agent_worker.py process it.
+        # Otherwise, run in-process background task via asyncio.create_task without double-enqueueing.
         if (active_worker_detected or use_worker) and stream_job_id:
             logger.info(f"⚡ Negotiation {negotiation_id} assigned to distributed agent_worker via stream job {stream_job_id}.")
         else:

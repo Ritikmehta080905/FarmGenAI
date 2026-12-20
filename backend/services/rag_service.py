@@ -49,6 +49,8 @@ COLLECTION_NAMES = [
     "negotiation_memory",  # strategy outcomes, reflection memory, trust profiles
     "market_history",      # historical prices, past deals
     "transport_knowledge", # vehicle logistics, handling requirements
+    "warehouse_knowledge", # warehouse facilities, cold storage standards, holding tariffs
+    "processor_knowledge", # industrial milling, conversion yields, moisture ceilings
 ]
 
 class SentenceTransformerEmbeddings(Embeddings):
@@ -273,6 +275,11 @@ class RAGService:
             "ids": [ids]
         }
 
+    def query_vector_store(self, collection_name: str, query_text: str, n_results: int = 3, where_dict: dict = None):
+        """Search a vector store collection and return an AwaitableDict matching ChromaDB query structure."""
+        res = self.query_collection(collection_name, query_text, n_results, where_dict)
+        return AwaitableDict(res)
+
     # Legacy helper wrappers made sync/async compatible
     def add_mandi_record(self, record_id: str, text: str, metadata: dict):
         self.add_document("market_history", record_id, text, metadata)
@@ -318,6 +325,104 @@ class RAGService:
         formatted = []
         for doc in docs:
             formatted.append({"text": doc.page_content, "metadata": doc.metadata})
+        return formatted
+
+    def query_warehouse_knowledge(
+        self,
+        query_text: str,
+        crop: str = None,
+        district: str = None,
+        facility_type: str = None,
+        n_results: int = 3
+    ) -> List[Dict[str, Any]]:
+        """
+        Search warehouse guidelines, cold chain parameters, and facility capacities.
+        Includes source attribution and metadata citations.
+        """
+        vs = self.vectorstores.get("warehouse_knowledge") or self.vectorstores.get("agri_knowledge")
+        if not vs:
+            return []
+        
+        where = {}
+        if district:
+            where["district"] = district.strip().capitalize()
+        if facility_type:
+            where["type"] = facility_type
+        
+        docs = vs.similarity_search(query_text, k=n_results, filter=where if where else None)
+        formatted = []
+        for doc in docs:
+            formatted.append({
+                "text": doc.page_content,
+                "metadata": doc.metadata,
+                "source": doc.metadata.get("source", "warehouses.json"),
+                "facility_name": doc.metadata.get("name", "Maharashtra Godown Hub")
+            })
+        return formatted
+
+    def query_processor_knowledge(
+        self,
+        query_text: str,
+        crop: str = None,
+        district: str = None,
+        n_results: int = 3
+    ) -> List[Dict[str, Any]]:
+        """
+        Search agro-processing standards, milling conversion ratios, and moisture ceilings.
+        Includes source attribution and metadata citations.
+        """
+        vs = self.vectorstores.get("processor_knowledge") or self.vectorstores.get("agri_knowledge")
+        if not vs:
+            return []
+        
+        where = {}
+        if crop:
+            where["crop"] = crop.strip().capitalize()
+            
+        docs = vs.similarity_search(query_text, k=n_results, filter=where if where else None)
+        formatted = []
+        for doc in docs:
+            formatted.append({
+                "text": doc.page_content,
+                "metadata": doc.metadata,
+                "source": doc.metadata.get("source", "processor_catalog.json"),
+                "processor_name": doc.metadata.get("name", "Maharashtra Agro Millers")
+            })
+        return formatted
+
+    def query_transport_knowledge(
+        self,
+        query_text: str,
+        vehicle_type: str = None,
+        location: str = None,
+        n_results: int = 3
+    ) -> List[Dict[str, Any]]:
+        """
+        Search transport fleet specs, regional carriers, and cold-chain handling guidelines.
+        """
+        vs = self.vectorstores.get("transport_knowledge") or self.vectorstores.get("agri_knowledge")
+        if not vs:
+            return []
+
+        conditions = []
+        if vehicle_type:
+            conditions.append({"vehicle_type": str(vehicle_type)})
+        if location:
+            conditions.append({"location": str(location)})
+        where = conditions[0] if len(conditions) == 1 else ({"$and": conditions} if len(conditions) > 1 else None)
+
+        docs = vs.similarity_search(query_text, k=n_results, filter=where)
+        if not docs and where:
+            docs = vs.similarity_search(query_text, k=n_results)
+
+        formatted = []
+        for doc in docs:
+            formatted.append({
+                "text": doc.page_content,
+                "metadata": doc.metadata,
+                "source": doc.metadata.get("source", "transporters.json"),
+                "provider_name": doc.metadata.get("provider_name", "Maharashtra Transport Fleet"),
+            })
         return formatted
 
     def ingest_knowledge_base(self):

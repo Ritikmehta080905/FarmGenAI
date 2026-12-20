@@ -310,6 +310,10 @@ async def test_11_shared_multi_agent_workflow():
 @pytest.mark.asyncio
 async def test_12_api_endpoint_execute_and_session_persistence():
     """Test full HTTP API POST /api/v1/agent-testing/execute and GET /api/v1/agent-testing/sessions."""
+    from backend.core.security import create_access_token
+    farmer_token = str(create_access_token({"sub": "usr_tester_farmer", "role": "farmer"}))
+    headers = {"Authorization": f"Bearer {farmer_token}"}
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         payload = {
@@ -327,15 +331,15 @@ async def test_12_api_endpoint_execute_and_session_persistence():
                 "force_deterministic": True
             }
         }
-        res = await client.post("/api/v1/agent-testing/execute", json=payload)
+        res = await client.post("/api/v1/agent-testing/execute", json=payload, headers=headers)
         assert res.status_code == 200
         data = res.json()
         assert data["success"] is True
         assert "session_id" in data["data"]
         session_id = data["data"]["session_id"]
 
-        # Fetch session
-        res_get = await client.get(f"/api/v1/agent-testing/sessions/{session_id}")
+        # Fetch session as owning user
+        res_get = await client.get(f"/api/v1/agent-testing/sessions/{session_id}", headers=headers)
         assert res_get.status_code == 200
         session_data = res_get.json()["data"]
         assert session_data["agent_type"] == "farmer"

@@ -4,8 +4,6 @@ import { authReducer, initialAuthState, AUTH_ACTIONS } from '../reducers/authRed
 
 const AuthContext = createContext(null);
 
-const DEFAULT_DEMO_USER = { id: 1, name: 'Demo User', role: 'farmer' };
-
 export function AuthProvider({ children }) {
   const [state, dispatch] = useReducer(authReducer, initialAuthState);
 
@@ -18,7 +16,9 @@ export function AuthProvider({ children }) {
       try {
         dispatch({ type: AUTH_ACTIONS.LOGIN_SUCCESS, payload: JSON.parse(storedUser) });
       } catch (e) {
-        dispatch({ type: AUTH_ACTIONS.LOGIN_SUCCESS, payload: DEFAULT_DEMO_USER });
+        localStorage.removeItem('agri_token');
+        localStorage.removeItem('agri_user');
+        dispatch({ type: AUTH_ACTIONS.LOGOUT });
       }
     } else {
       dispatch({ type: AUTH_ACTIONS.LOGOUT });

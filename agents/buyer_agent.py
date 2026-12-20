@@ -970,7 +970,10 @@ class BuyerAgent(BaseAgent):
             return {
                 "decision": "REJECT",
                 "counter_price": None,
-                "reason": "Final round reached without reaching acceptable terms below reservation price.",
+                "reason": (
+                    f"Offer ₹{price}/kg strictly exceeds maximum allowable reservation ceiling "
+                    f"(₹{self.reservation_price}/kg); final round rejected."
+                ),
             }
 
         # 5. Strategic Concession Step (Boulware vs Linear vs Conceder)

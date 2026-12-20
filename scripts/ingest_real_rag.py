@@ -19,18 +19,44 @@ DATASET_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bac
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
 def main():
-    print(f"Connecting to ChromaDB at localhost:8001...")
-    client = chromadb.HttpClient(host="localhost", port=8001)
-    client.heartbeat()
-    print("Connected to ChromaDB!")
+    chroma_url = os.getenv("CHROMA_URL")
+    if chroma_url and "://" in chroma_url:
+        parts = chroma_url.split("://")[1].split(":")
+        host = parts[0]
+        port = int(parts[1]) if len(parts) > 1 else 8000
+    else:
+        host = os.getenv("CHROMA_HOST", "chromadb")
+        port = int(os.getenv("CHROMA_PORT", 8000))
+
+    try:
+        print(f"Connecting to ChromaDB at {host}:{port}...")
+        client = chromadb.HttpClient(host=host, port=port)
+        client.heartbeat()
+        print(f"Connected to ChromaDB at {host}:{port}!")
+    except Exception as e:
+        print(f"Connection failed ({e}). Trying localhost:8001 fallback...")
+        client = chromadb.HttpClient(host="localhost", port=8001)
+        client.heartbeat()
+        print("Connected to ChromaDB at localhost:8001!")
 
     print(f"Loading SentenceTransformer model '{EMBEDDING_MODEL}'...")
     encoder = SentenceTransformer(EMBEDDING_MODEL)
     print("Model loaded successfully!")
 
+    CANONICAL_COLLECTION_MAP = {
+        "crop_knowledge": "agri_knowledge",
+        "weather_knowledge": "agri_knowledge",
+        "government_rules": "agri_knowledge",
+        "government_schemes": "agri_knowledge",
+        "historical_negotiations": "negotiation_memory",
+        "reflection_memory": "negotiation_memory",
+        "market_prices": "market_history",
+    }
+
     def add_to_collection(col_name: str, ids: list, texts: list, metadatas: list, force_update: bool = False):
         if not ids:
             return
+        col_name = CANONICAL_COLLECTION_MAP.get(col_name, col_name)
         col = client.get_or_create_collection(
             name=col_name,
             metadata={"description": f"AgriNegotiator {col_name} real vector store"}
@@ -153,8 +179,7 @@ def main():
                 "crops": crops_str,
                 "source": "seasonal_calendar.json"
             })
-        add_to_collection("crop_knowledge", ids, texts, metas)
-        add_to_collection("weather_knowledge", ids, texts, metas)
+        add_to_collection("agri_knowledge", ids, texts, metas)
 
     # ──────────────────────────────────────────────────────────────────────────
     # 2. GOVERNMENT RULES & MSP DIRECTIVES
@@ -239,8 +264,7 @@ def main():
                 "grade": item.get("grade", "A"),
                 "source": "historical_negotiations.json"
             })
-        add_to_collection("historical_negotiations", ids, texts, metas, force_update=True)
-        add_to_collection("reflection_memory", ids, texts, metas, force_update=True)
+        add_to_collection("negotiation_memory", ids, texts, metas, force_update=True)
 
     # ──────────────────────────────────────────────────────────────────────────
     # 4. REAL APMC MANDI PRICES
@@ -333,6 +357,64 @@ def main():
                 "source": "transporters.json"
             })
         add_to_collection("transport_knowledge", ids, texts, metas)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 6. PROCESSOR KNOWLEDGE & INDUSTRIAL MILLING STANDARDS
+    # ──────────────────────────────────────────────────────────────────────────
+    print("\n6. Ingesting Processor Knowledge & Industrial Milling Standards...")
+    from backend.services.processor_service import _PROCESSOR_CATALOG
+    from backend.agents.processor_agent.workflow import MAX_MOISTURE_CEILINGS, OUTPUT_YIELD_MAP
+
+    ids, texts, metas = [], [], []
+
+    # A. Ingest Specific Processing Mills
+    for item in _PROCESSOR_CATALOG:
+        crops_str = ", ".join(item.get("crop_types", []))
+        text = (
+            f"Industrial Processor: {item.get('name')}\n"
+            f"Location: {item.get('location')} District, Maharashtra\n"
+            f"Supported Crops: {crops_str}\n"
+            f"Processing Rate / Tariff: ₹{item.get('price_per_kg')}/kg\n"
+            f"Output Products: {item.get('output_product')}\n"
+            f"Daily Intake Capacity: {item.get('capacity_kg'):,.0f} kg (Min Batch: {item.get('min_order_kg'):,.0f} kg)"
+        )
+        doc_id = f"proc_{item.get('processor_id')}"
+        ids.append(doc_id)
+        texts.append(text)
+        metas.append({
+            "name": item.get("name"),
+            "location": item.get("location"),
+            "crops": crops_str,
+            "category": "Processing Mill",
+            "source": "processor_catalog.json"
+        })
+
+    # B. Ingest Statutory Moisture Ceilings & Yield Maps
+    for crop_name, ceiling in MAX_MOISTURE_CEILINGS.items():
+        yield_info = OUTPUT_YIELD_MAP.get(crop_name, {})
+        primary_out = yield_info.get("primary", "Processed Goods")
+        yield_pct = yield_info.get("yield_pct", 70.0)
+        byproduct = yield_info.get("byproduct", "Organic Residue")
+        
+        text = (
+            f"Industrial Agro-Processing Quality Standard: {crop_name.capitalize()}\n"
+            f"Statutory Maximum Moisture Tolerance: {ceiling}%\n"
+            f"Quality Rule: Raw produce exceeding {ceiling}% moisture is rejected or subject to drying penalty.\n"
+            f"Primary Commercial Output: {primary_out} ({yield_pct}% typical yield by weight)\n"
+            f"Byproduct Recovery: {byproduct}"
+        )
+        doc_id = f"proc_std_{crop_name}"
+        ids.append(doc_id)
+        texts.append(text)
+        metas.append({
+            "crop": crop_name.capitalize(),
+            "moisture_ceiling": ceiling,
+            "primary_output": primary_out,
+            "category": "Processing Standard",
+            "source": "statutory_standards"
+        })
+
+    add_to_collection("processor_knowledge", ids, texts, metas, force_update=True)
 
     print("\n=======================================================")
     print("ALL REAL DATASETS SUCCESSFULLY INGESTED INTO CHROMADB!")

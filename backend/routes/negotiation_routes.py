@@ -9,23 +9,75 @@ from database.db import Database  # M2 fix: moved to top — was imported at lin
 router = APIRouter()
 
 
+from backend.core.security import get_current_user
+from backend.core.constants import validate_crop, WorkflowMode, get_allowed_agents
+
+
+def _get_user_id(current_user: dict) -> str:
+    return str(current_user.get("sub") or current_user.get("user_id") or current_user.get("id") or "")
+
+
+def _is_admin(current_user: dict) -> bool:
+    return str(current_user.get("role", "")).lower() == "admin"
+
+
+async def _authorize_negotiation_access(negotiation_id: str, current_user: dict) -> dict:
+    status_data = await controller.get_negotiation_status(negotiation_id)
+    if not status_data:
+        raise HTTPException(status_code=404, detail="Negotiation not found")
+    if _is_admin(current_user):
+        return status_data
+    uid = _get_user_id(current_user)
+    participants = {
+        str(x) for x in (
+            status_data.get("user_id"),
+            status_data.get("farmer_id"),
+            status_data.get("buyer_id"),
+        ) if x
+    }
+    req_id = status_data.get("requirement_id")
+    if req_id:
+        try:
+            from backend.services.buyer_workflow_service import buyer_workflow_service
+            wf = await buyer_workflow_service.get_workflow_state(requirement_id=req_id)
+            if wf and wf.get("buyer_id"):
+                participants.add(str(wf["buyer_id"]))
+        except Exception:
+            pass
+    if not uid or uid not in participants:
+        raise HTTPException(status_code=403, detail="Not authorized to access this negotiation")
+    return status_data
+
+
 @router.get("")
 @router.get("/")
-async def list_negotiations():
+async def list_negotiations(current_user: dict = Depends(get_current_user)):
     try:
         items = await Database.list_negotiations_async()
+    except Exception:
+        items = list(Database.negotiations.values())
+    if _is_admin(current_user):
         return items
-    except Exception as e:
-        return list(Database.negotiations.values())
+    uid = _get_user_id(current_user)
+    return [
+        n for n in items
+        if uid and uid in {
+            str(n.get("user_id") or ""),
+            str(n.get("farmer_id") or ""),
+            str(n.get("buyer_id") or ""),
+        }
+    ]
 
-from backend.core.security import get_current_user_optional
-from backend.core.constants import validate_crop, WorkflowMode, get_allowed_agents
 
 @router.post("")
 @router.post("/")
 @router.post("/start-negotiation")
-async def start_negotiation(request: StartNegotiationRequest, current_user: dict = Depends(get_current_user_optional)):
+async def start_negotiation(request: StartNegotiationRequest, current_user: dict = Depends(get_current_user)):
     try:
+        role = str(current_user.get("role", "")).lower()
+        if role not in ("farmer", "buyer", "admin"):
+            raise HTTPException(status_code=403, detail="Only farmer, buyer, or admin roles can start negotiations.")
+
         payload = request.model_dump()
 
         # Pillar 1: Global Canonical 7-Crop Restriction Enforcement
@@ -43,11 +95,13 @@ async def start_negotiation(request: StartNegotiationRequest, current_user: dict
         if min_price <= 0:
             raise HTTPException(status_code=400, detail="Listing minimum price must be strictly greater than 0.")
 
-        if current_user:
-            payload["user_id"] = current_user.get("id")
-            payload["stakeholder_role"] = current_user.get("role", "FARMER").upper()
-        else:
-            payload["stakeholder_role"] = "FARMER" # Default fallback
+        uid = _get_user_id(current_user)
+        payload["user_id"] = uid
+        payload["stakeholder_role"] = role.upper()
+        if role == "farmer" and not payload.get("farmer_id"):
+            payload["farmer_id"] = uid
+        elif role == "buyer" and not payload.get("buyer_id"):
+            payload["buyer_id"] = uid
 
         # Pillar 2: Permission-based Workflow Scope
         mode = payload.get("workflow_mode") or WorkflowMode.FULL_SUPPLY_CHAIN
@@ -64,7 +118,7 @@ async def start_negotiation(request: StartNegotiationRequest, current_user: dict
 
 @router.get("/agents")
 @router.get("/agents/")
-async def get_agents():
+async def get_agents(current_user: dict = Depends(get_current_user)):
     try:
         return {"agents": await controller.list_agents()}
     except Exception as e:
@@ -73,18 +127,15 @@ async def get_agents():
 @router.get("/stream/status")
 @router.get("/stream-status")
 @router.get("/worker/status")
-async def get_stream_status():
+async def get_stream_status(current_user: dict = Depends(get_current_user)):
     from backend.core.redis import redis_manager
     return await redis_manager.get_stream_stats()
 
 @router.get("/{negotiation_id}")
 @router.get("/negotiation-status/{negotiation_id}")
-async def get_negotiation_status(negotiation_id: str):
+async def get_negotiation_status(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     try:
-        status = await controller.get_negotiation_status(negotiation_id)
-        if not status:
-            raise HTTPException(status_code=404, detail="Negotiation not found")
-        return status
+        return await _authorize_negotiation_access(negotiation_id, current_user)
     except HTTPException:
         raise
     except Exception as e:
@@ -97,9 +148,28 @@ from datetime import datetime, timezone
 
 @router.post("/{negotiation_id}/accept")
 @router.post("/{negotiation_id}/finalize")
-async def accept_deal(negotiation_id: str, payload: dict = None):
+async def accept_deal(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
-        status_data = await controller.get_negotiation_status(negotiation_id) or {}
+        status_data = await _authorize_negotiation_access(negotiation_id, current_user)
+        req_idemp = payload.get("idempotency_key") if isinstance(payload, dict) else None
+        if req_idemp and status_data.get("status") == "DEAL":
+            stored_idemp = status_data.get("idempotency_key") or (
+                (status_data.get("end_to_end_deal") or {}).get("idempotency_key")
+                if isinstance(status_data.get("end_to_end_deal"), dict) else None
+            )
+            if stored_idemp == req_idemp and status_data.get("contract_hash"):
+                existing_txn = status_data.get("end_to_end_deal") if isinstance(status_data.get("end_to_end_deal"), dict) else {}
+                return {
+                    "status": "success",
+                    "idempotent_replay": True,
+                    "message": "Deal already finalized for idempotency key.",
+                    "negotiation_id": negotiation_id,
+                    "transaction_id": existing_txn.get("transaction_id") or f"TXN-MH-2026-{str(negotiation_id).replace('neg_', '').upper()}",
+                    "contract_hash": status_data.get("contract_hash"),
+                    "contract_signature": existing_txn.get("contract_signature"),
+                    "data": existing_txn,
+                    "contract": existing_txn,
+                }
         p_price = (payload.get("price") or payload.get("final_price") or payload.get("agreed_price") or payload.get("counter_price")) if isinstance(payload, dict) else None
         final_p_raw = p_price or status_data.get("final_price") or status_data.get("target_price") or status_data.get("price") or status_data.get("min_price") or 50.0
         p_qty = (payload.get("quantity") or payload.get("procurement_volume")) if isinstance(payload, dict) else None
@@ -170,8 +240,20 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
         net_payout = round(total_val - cess_amt, 2)
         block_num = 18942000 + int(hashlib.md5(clean_id.encode()).hexdigest()[:6], 16) % 100000
         
-        raw_hash_input = f"{txn_id}:{crop}:{qty}:{final_p}:{datetime.now(timezone.utc).isoformat()}"
-        contract_hash = "0x" + hashlib.sha256(raw_hash_input.encode()).hexdigest()
+        from backend.core.security import sign_contract_payload
+        signed_at = datetime.now(timezone.utc).isoformat()
+        contract_payload = {
+            "transaction_id": txn_id,
+            "negotiation_id": negotiation_id,
+            "crop": crop,
+            "quantity": qty,
+            "final_price": final_p,
+            "farmer": farmer,
+            "buyer": buyer,
+            "signed_at": signed_at,
+        }
+        raw_hash, contract_signature = sign_contract_payload(contract_payload)
+        contract_hash = "0x" + raw_hash
 
         txn_record = {
             "transaction_id": txn_id,
@@ -191,7 +273,10 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
             "blockchain_network": "Maharashtra APMC Private Consortium Ledger (EVM Keccak-256 / SHA-256)",
             "block_number": block_num,
             "contract_hash": contract_hash,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "contract_signature": contract_signature,
+            "contract_data": contract_payload,
+            "idempotency_key": req_idemp,
+            "created_at": signed_at,
             "framework": "Maharashtra APMC Model Act Compliant Electronic Trade",
             "farmer_name": farmer,
             "buyer_name": buyer
@@ -202,8 +287,8 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
             txn_record["transport_plan"] = transport_plan
 
         # Store in Database history
-        user_id = (payload.get("user_id") if isinstance(payload, dict) else None) or status_data.get("user_id") or status_data.get("buyer_id") or "usr_buyer_demo"
-        farmer_user_id = (payload.get("farmer_id") if isinstance(payload, dict) else None) or status_data.get("farmer_id") or "usr_farmer_demo"
+        user_id = status_data.get("user_id") or status_data.get("buyer_id") or _get_user_id(current_user)
+        farmer_user_id = status_data.get("farmer_id") or _get_user_id(current_user)
 
         hist_payload = {
             "type": "DEAL_FINALIZED",
@@ -246,8 +331,12 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
                 "buyer": buyer,
                 "buyer_name": buyer,
                 "transaction_id": txn_id,
-                "contract_hash": contract_hash
+                "contract_hash": contract_hash,
+                "end_to_end_deal": txn_record,
+                "signatures": {"contract_signature": contract_signature, "signed_at": signed_at},
             }
+            if req_idemp:
+                update_data["idempotency_key"] = req_idemp
             if transport_plan:
                 update_data["transport_plan"] = transport_plan
             if isinstance(payload, dict):
@@ -281,9 +370,10 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
 
         # Broadcast via WebSocket hub if available
         try:
-            from backend.websocket.hub import hub
-            await hub.broadcast_to_negotiation(negotiation_id, {
+            from backend.websocket.agent_updates import agent_update_hub
+            await agent_update_hub.broadcast({
                 "event": "NEGOTIATION_FINISHED",
+                "type": "NEGOTIATION_COMPLETED",
                 "status": "DEAL",
                 "negotiation_id": negotiation_id,
                 "transaction_id": txn_id,
@@ -292,8 +382,8 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
                 "buyer": buyer,
                 "deal": txn_record
             })
-        except Exception:
-            pass
+        except Exception as ws_err:
+            logger.debug(f"WebSocket broadcast failed for {negotiation_id}: {ws_err}")
 
         # Deduct sold quantity from listing inventory if linked to a crop listing
         listing_id = (payload.get("listing_id") if isinstance(payload, dict) else None) or status_data.get("listing_id")
@@ -305,12 +395,19 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
             except Exception as e:
                 pass
 
+        try:
+            from backend.core.metrics import DEALS_FINALIZED
+            DEALS_FINALIZED.labels(status="DEAL").inc()
+        except Exception:
+            pass
+
         return {
             "status": "success",
             "message": "Deal finalized, digitally signed and recorded.",
             "negotiation_id": negotiation_id,
             "transaction_id": txn_id,
             "contract_hash": contract_hash,
+            "contract_signature": contract_signature,
             "data": txn_record,
             "contract": txn_record
         }
@@ -320,21 +417,41 @@ async def accept_deal(negotiation_id: str, payload: dict = None):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/{negotiation_id}/transaction")
-async def get_deal_transaction(negotiation_id: str):
+async def get_deal_transaction(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     try:
-        status_data = await controller.get_negotiation_status(negotiation_id) or {}
+        from backend.core.security import verify_contract_signature
+        status_data = await _authorize_negotiation_access(negotiation_id, current_user)
+        stored_deal = status_data.get("end_to_end_deal") if isinstance(status_data.get("end_to_end_deal"), dict) else {}
+        stored_hash = status_data.get("contract_hash") or stored_deal.get("contract_hash")
+        stored_data = stored_deal.get("contract_data")
+        stored_sig = stored_deal.get("contract_signature") or (
+            (status_data.get("signatures") or {}).get("contract_signature")
+            if isinstance(status_data.get("signatures"), dict) else None
+        )
+
+        integrity_verified = None
+        if stored_data and stored_hash:
+            integrity_verified = verify_contract_signature(stored_data, stored_hash, stored_sig)
+            if not integrity_verified:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Contract integrity verification failed: stored contract hash/signature mismatch.",
+                )
+
         final_p = status_data.get("final_price") or status_data.get("price") or 15.0
         qty = status_data.get("quantity") or 3000.0
         crop = status_data.get("crop") or "Produce"
         clean_id = str(negotiation_id).replace("neg_", "").upper()
-        txn_id = f"TXN-MH-2026-{clean_id}"
-        contract_hash = "0x" + hashlib.sha256(f"{txn_id}:{crop}:{qty}:{final_p}".encode()).hexdigest()
+        txn_id = stored_deal.get("transaction_id") or f"TXN-MH-2026-{clean_id}"
+        contract_hash = stored_hash or ("0x" + hashlib.sha256(f"{txn_id}:{crop}:{qty}:{final_p}".encode()).hexdigest())
 
         return {
             "success": True,
             "transaction_id": txn_id,
             "negotiation_id": negotiation_id,
             "contract_hash": contract_hash,
+            "contract_signature": stored_sig,
+            "integrity_verified": integrity_verified,
             "crop": crop,
             "quantity": qty,
             "price": final_p,
@@ -345,14 +462,16 @@ async def get_deal_transaction(negotiation_id: str):
             "farmer": status_data.get("farmer_name") or status_data.get("farmer") or "Gurpreet Singh",
             "buyer": status_data.get("buyer_name") or status_data.get("buyer") or "Buyer Enterprise"
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=404, detail=str(e))
 
 @router.post("/{negotiation_id}/reject")
-async def reject_deal(negotiation_id: str):
+async def reject_deal(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     try:
+        status_data = await _authorize_negotiation_access(negotiation_id, current_user)
         await Database.update_negotiation_async(negotiation_id, {"status": "FAILED"})
-        status_data = await controller.get_negotiation_status(negotiation_id) or {}
         req_id = status_data.get("requirement_id")
         if req_id:
             try:
@@ -365,13 +484,16 @@ async def reject_deal(negotiation_id: str):
             except Exception:
                 pass
         return {"status": "success", "message": "Deal rejected", "negotiation_id": negotiation_id}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/{negotiation_id}/counter")
 @router.post("/{negotiation_id}/intervene")
-async def intervene_deal(negotiation_id: str, payload: dict = None):
+async def intervene_deal(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
+        await _authorize_negotiation_access(negotiation_id, current_user)
         p_dict = payload or {}
         if "counter_price" in p_dict and "price" not in p_dict:
             p_dict["price"] = p_dict["counter_price"]
@@ -383,9 +505,9 @@ async def intervene_deal(negotiation_id: str, payload: dict = None):
 
 @router.post("/{negotiation_id}/copilot-action")
 @router.post("/{negotiation_id}/copilot")
-async def copilot_action(negotiation_id: str, payload: dict = None):
+async def copilot_action(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
-        status_data = await controller.get_negotiation_status(negotiation_id) or {}
+        status_data = await _authorize_negotiation_access(negotiation_id, current_user)
         crop = (payload and payload.get("context", {}).get("crop")) or status_data.get("crop") or "Produce"
         curr_offer = (payload and payload.get("context", {}).get("current_offer")) or status_data.get("final_price") or status_data.get("price") or 50.0
         
@@ -417,14 +539,16 @@ async def copilot_action(negotiation_id: str, payload: dict = None):
             "reasoning": advice,
             "action": "COUNTER" if not is_competitive else "ACCEPT"
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/{negotiation_id}/payment")
 @router.post("/{negotiation_id}/pay")
-async def process_payment_and_escrow(negotiation_id: str, payload: dict = None):
+async def process_payment_and_escrow(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
-        status_data = await controller.get_negotiation_status(negotiation_id) or {}
+        status_data = await _authorize_negotiation_access(negotiation_id, current_user)
         clean_id = str(negotiation_id).replace("neg_", "").upper()
         p = float(status_data.get("final_price") or status_data.get("price") or 50.0)
         q = float(status_data.get("quantity") or 1000.0)
@@ -446,12 +570,15 @@ async def process_payment_and_escrow(negotiation_id: str, payload: dict = None):
             "payout_status": "DISBURSED_TO_FARMER_ACCOUNT",
             "settlement_timestamp": datetime.now(timezone.utc).isoformat()
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/{negotiation_id}/autonomous-step")
-async def autonomous_step_route(negotiation_id: str):
+async def autonomous_step_route(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     try:
+        await _authorize_negotiation_access(negotiation_id, current_user)
         return await controller.autonomous_step(negotiation_id)
     except HTTPException:
         raise
@@ -459,15 +586,19 @@ async def autonomous_step_route(negotiation_id: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/{negotiation_id}/feedback")
-async def feedback_deal(negotiation_id: str, payload: dict = None):
+async def feedback_deal(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
+        await _authorize_negotiation_access(negotiation_id, current_user)
         return {"status": "success", "message": "Feedback recorded", "negotiation_id": negotiation_id}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.get("/{negotiation_id}/parallel-branches")
-async def get_parallel_branches_route(negotiation_id: str):
+async def get_parallel_branches_route(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     try:
+        await _authorize_negotiation_access(negotiation_id, current_user)
         branches = await controller.get_parallel_branches(negotiation_id)
         return {"status": "SUCCESS", "negotiation_id": negotiation_id, "branches": branches}
     except HTTPException:
@@ -476,8 +607,9 @@ async def get_parallel_branches_route(negotiation_id: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/{negotiation_id}/parallel-procure")
-async def parallel_procure_route(negotiation_id: str, payload: dict = None):
+async def parallel_procure_route(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     try:
+        await _authorize_negotiation_access(negotiation_id, current_user)
         return await controller.run_parallel_procurement(negotiation_id, payload or {})
     except HTTPException:
         raise
@@ -485,11 +617,9 @@ async def parallel_procure_route(negotiation_id: str, payload: dict = None):
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/{negotiation_id}/dispatch-worker")
-async def dispatch_negotiation_to_worker(negotiation_id: str):
+async def dispatch_negotiation_to_worker(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     from backend.core.redis import redis_manager
-    status_data = await controller.get_negotiation_status(negotiation_id)
-    if not status_data:
-        raise HTTPException(status_code=404, detail="Negotiation not found")
+    status_data = await _authorize_negotiation_access(negotiation_id, current_user)
     job_id = await redis_manager.enqueue_negotiation_job(negotiation_id, status_data)
     if not job_id:
         raise HTTPException(status_code=503, detail="Redis Stream is unavailable or not connected")
@@ -502,13 +632,13 @@ async def dispatch_negotiation_to_worker(negotiation_id: str):
 
 
 @router.get("/{negotiation_id}/workflow")
-async def get_negotiation_workflow(negotiation_id: str):
+async def get_negotiation_workflow(negotiation_id: str, current_user: dict = Depends(get_current_user)):
     """
     Authoritative Multi-Agent Supply Chain Workflow State endpoint for any negotiation
     (Farmer-initiated or Buyer-initiated).
     """
     from backend.services.buyer_workflow_service import buyer_workflow_service
-    status_data = await controller.get_negotiation_status(negotiation_id) or {}
+    status_data = await _authorize_negotiation_access(negotiation_id, current_user)
     req_id = status_data.get("requirement_id") or negotiation_id
 
     state = await buyer_workflow_service.get_workflow_state(requirement_id=req_id)
@@ -624,12 +754,12 @@ async def get_negotiation_workflow(negotiation_id: str):
 
 
 @router.post("/{negotiation_id}/workflow/step")
-async def step_negotiation_workflow(negotiation_id: str, payload: dict = None):
+async def step_negotiation_workflow(negotiation_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
     """
     Executes a step in the multi-agent supply chain workflow for this negotiation.
     """
     from backend.services.buyer_workflow_service import buyer_workflow_service
-    status_data = await controller.get_negotiation_status(negotiation_id) or {}
+    status_data = await _authorize_negotiation_access(negotiation_id, current_user)
     req_id = status_data.get("requirement_id") or negotiation_id
 
     action_override = payload.get("action") if isinstance(payload, dict) else None

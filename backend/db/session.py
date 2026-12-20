@@ -117,6 +117,7 @@ async def init_db():
             
             "ALTER TABLE buyers ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
             "ALTER TABLE negotiations ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
+            "ALTER TABLE negotiations ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR;",
             "ALTER TABLE offers ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
             "ALTER TABLE contracts ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
             "ALTER TABLE history ADD COLUMN IF NOT EXISTS trace_id VARCHAR;",
@@ -140,10 +141,38 @@ async def init_db():
             "ALTER TABLE transport_carrier_bookings ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR;",
             "ALTER TABLE buyer_workflow_states ADD COLUMN IF NOT EXISTS final_plan JSONB;"
         ]
-        for stmt in alter_statements:
-            try:
-                await conn.execute(text(stmt))
-            except Exception:
-                pass
+        dialect_name = conn.dialect.name
+        if dialect_name == "sqlite":
+            import re
+            sqlite_cols_cache: dict[str, set[str]] = {}
+            for stmt in alter_statements:
+                match = re.match(
+                    r"ALTER TABLE\s+(\w+)\s+ADD COLUMN IF NOT EXISTS\s+(\w+)\s+(.+?);?$",
+                    stmt.strip(),
+                    flags=re.IGNORECASE,
+                )
+                if not match:
+                    continue
+                table_name, col_name, col_type = match.groups()
+                if table_name not in sqlite_cols_cache:
+                    try:
+                        res = await conn.execute(text(f"PRAGMA table_info({table_name})"))
+                        sqlite_cols_cache[table_name] = {row[1] for row in res.fetchall()}
+                    except Exception:
+                        sqlite_cols_cache[table_name] = set()
+                if col_name in sqlite_cols_cache[table_name]:
+                    continue
+                sqlite_type = re.sub(r"\bJSONB\b", "JSON", col_type, flags=re.IGNORECASE)
+                try:
+                    await conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sqlite_type}"))
+                    sqlite_cols_cache[table_name].add(col_name)
+                except Exception as sqlite_err:
+                    logging.debug(f"SQLite migration note for {table_name}.{col_name}: {sqlite_err}")
+        else:
+            for stmt in alter_statements:
+                try:
+                    await conn.execute(text(stmt))
+                except Exception as pg_err:
+                    logging.debug(f"Postgres migration note: {pg_err}")
 
 

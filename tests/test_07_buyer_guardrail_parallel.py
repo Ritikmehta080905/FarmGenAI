@@ -128,21 +128,23 @@ def test_finalize_deal_rejects_invalid_entries_and_guardrail_violations():
         }
         await Database.create_negotiation_async(payload)
 
+        admin_user = {"sub": "test_admin", "role": "admin"}
+
         # 1. Price ceiling violation (2000.0) -> strictly rejected
         with pytest.raises(HTTPException) as exc_info:
-            await accept_deal(neg_id, {"price": 2000.0, "quantity": 2500, "crop": "Soybean"})
+            await accept_deal(neg_id, {"price": 2000.0, "quantity": 2500, "crop": "Soybean"}, current_user=admin_user)
         assert exc_info.value.status_code == 400
         assert "exceeds statutory ceiling" in exc_info.value.detail
 
         # 2. Price floor violation (2.0) -> strictly rejected
         with pytest.raises(HTTPException) as exc_info:
-            await accept_deal(neg_id, {"price": 2.0, "quantity": 2500, "crop": "Soybean"})
+            await accept_deal(neg_id, {"price": 2.0, "quantity": 2500, "crop": "Soybean"}, current_user=admin_user)
         assert exc_info.value.status_code == 400
         assert "below the statutory APMC floor threshold" in exc_info.value.detail
 
         # 3. Invalid volume (<= 0) -> strictly rejected
         with pytest.raises(HTTPException) as exc_info:
-            await accept_deal(neg_id, {"price": 47.5, "quantity": -500, "crop": "Soybean"})
+            await accept_deal(neg_id, {"price": 47.5, "quantity": -500, "crop": "Soybean"}, current_user=admin_user)
         assert exc_info.value.status_code == 400
         assert "strictly positive" in exc_info.value.detail
 
@@ -153,7 +155,7 @@ def test_finalize_deal_rejects_invalid_entries_and_guardrail_violations():
             "crop": "Soybean",
             "farmer": "Latur Farmers Cooperative",
             "buyer": "Enterprise Agro Ltd"
-        })
+        }, current_user=admin_user)
         assert res["status"] == "success"
         assert "TXN-MH-2026-" in res["transaction_id"]
         assert res["contract_hash"].startswith("0x")

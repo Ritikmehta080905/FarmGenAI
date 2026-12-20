@@ -1,10 +1,11 @@
 import axios from 'axios';
 import { API_CONFIG } from '@/config/api';
 
-const API_URL = '/api/v1';
+const API_URL = API_CONFIG.BASE_URL;
 
 export const api = axios.create({
   baseURL: API_URL,
+  timeout: API_CONFIG.TIMEOUT,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',

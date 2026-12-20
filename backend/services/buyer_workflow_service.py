@@ -663,7 +663,11 @@ class BuyerWorkflowService:
             # Double-click idempotency guard:
             # If the requested agent has already executed (completed or failed),
             # return current state cleanly without throwing ValueError.
-            if act_clean in state.get("completed_agents", []) or act_clean in state.get("failed_agents", []):
+            if (
+                act_clean in state.get("completed_agents", [])
+                or act_clean in state.get("failed_agents", [])
+                or (act_clean == "COMPLETE" and state.get("workflow_status") == "COMPLETED" and state.get("final_plan"))
+            ):
                 logger.info(f"[BUYER_ORCHESTRATOR] Idempotent call: {act_clean} already executed for req {requirement_id}. Returning state.")
                 return state
 
@@ -1036,9 +1040,22 @@ class BuyerWorkflowService:
 
             total_supply_chain_cost = round(farmer_total + transport_cost + warehouse_cost + processor_cost, 2)
 
-            # Generate Digital Contract Signature Hash
-            proof_str = f"{requirement_id}:{deal_id}:{qty}:{farmer_total}:{transport_cost}:{warehouse_cost}:{processor_cost}"
-            digital_sig = f"0x{hashlib.sha256(proof_str.encode()).hexdigest()[:16]}"
+            # Generate keyed HMAC-SHA256 Digital Contract Signature
+            from backend.core.security import sign_contract_payload
+            contract_payload = {
+                "requirement_id": requirement_id,
+                "workflow_id": state["workflow_id"],
+                "deal_id": deal_id,
+                "crop": crop,
+                "quantity_kg": qty,
+                "farmer_total": farmer_total,
+                "transport_cost": transport_cost,
+                "warehouse_cost": warehouse_cost,
+                "processor_cost": processor_cost,
+                "total_procurement_cost": total_supply_chain_cost,
+                "completed_at": now_iso,
+            }
+            contract_hash, digital_sig = sign_contract_payload(contract_payload)
 
             state["final_plan"] = {
                 "requirement_id": requirement_id,
@@ -1054,7 +1071,9 @@ class BuyerWorkflowService:
                 "processor_plan": p_outcome.get("selected_option") or p_outcome.get("result"),
                 "processor_cost": processor_cost,
                 "total_procurement_cost": total_supply_chain_cost,
+                "contract_hash": contract_hash,
                 "contract_signature": digital_sig,
+                "contract_data": contract_payload,
                 "completed_at": now_iso
             }
 
@@ -1135,6 +1154,226 @@ class BuyerWorkflowService:
                 break
 
         return state
+
+    # ── Master Supply Chain Graph Execution Bridge ───────────────────────────
+    async def execute_via_master_graph(self, requirement_id: str) -> Dict[str, Any]:
+        """
+        Executes multi-agent supply chain via canonical LangGraph MasterAgriSupplyChainGraph.
+        Stops at Human-In-The-Loop gate before contract signing, saving checkpoint state.
+        """
+        from backend.agents.master_graph import get_durable_master_graph
+        graph = await get_durable_master_graph()
+        state = await self.get_workflow_state(requirement_id=requirement_id)
+        if not state:
+            raise ValueError(f"Workflow not found for requirement: {requirement_id}")
+
+        farmer_deal = state.get("farmer_deal", {})
+        qty = float(state.get("quantity") if state.get("quantity") is not None else (farmer_deal.get("quantity") or 1000.0))
+        crop = str(state.get("crop") if state.get("crop") is not None else (farmer_deal.get("crop") or "Soybean"))
+        pickup = str(farmer_deal.get("supplier_location") or state.get("pickup_location") or "Nashik APMC, Maharashtra")
+        delivery = str(state.get("delivery_location") or "Pune, Maharashtra")
+        target_p = float(state.get("target_price") or farmer_deal.get("final_price") or 25.0)
+
+        thread_id = f"thread_{requirement_id}"
+        config = {"configurable": {"thread_id": thread_id}}
+
+        input_payload = {
+            "workflow_id": state.get("workflow_id") or f"wf_{requirement_id}",
+            "requirement_id": requirement_id,
+            "buyer_id": state.get("buyer_id", "buyer_system"),
+            "crop": crop,
+            "quantity": qty,
+            "target_price": target_p,
+            "reservation_price": float(target_p * 1.15),
+            "budget": float(qty * target_p * 1.15),
+            "location": delivery,
+            "delivery_location": delivery,
+            "pickup_location": pickup,
+            "holding_days": 7 if "WAREHOUSE" in state.get("selected_agents", []) else 0,
+            "need_transport": "TRANSPORT" in state.get("selected_agents", []),
+            "need_storage": "WAREHOUSE" in state.get("selected_agents", []),
+            "allow_processing": "PROCESSOR" in state.get("selected_agents", []),
+            "selected_agents": state.get("selected_agents", ["FARMER", "TRANSPORT", "WAREHOUSE", "PROCESSOR"]),
+            "winner": farmer_deal if (farmer_deal.get("valid") or farmer_deal.get("is_valid") or farmer_deal.get("status") in ("SUCCESS", "DEAL", "COMPLETED")) else None,
+            "farmer_deal": farmer_deal if (farmer_deal.get("valid") or farmer_deal.get("is_valid") or farmer_deal.get("status") in ("SUCCESS", "DEAL", "COMPLETED")) else None,
+            "status": "DEAL_SELECTED" if (farmer_deal.get("valid") or farmer_deal.get("is_valid") or farmer_deal.get("status") in ("SUCCESS", "DEAL", "COMPLETED")) else "NEW",
+            "requires_human_approval": True,
+            "human_approval_status": "PENDING_APPROVAL",
+        }
+
+        # Run master graph asynchronously
+        interrupted_or_done_state = await graph.ainvoke(input_payload, config=config)
+
+        # Map results back to buyer workflow memory
+        now_iso = datetime.now(timezone.utc).isoformat()
+        t_res = interrupted_or_done_state.get("transport_assignment")
+        w_res = interrupted_or_done_state.get("warehouse_assignment")
+        p_res = interrupted_or_done_state.get("processor_assignment")
+
+        if t_res:
+            state["agent_outcomes"][AGENT_TRANSPORT] = {
+                "agent": AGENT_TRANSPORT,
+                "status": "COMPLETED",
+                "cost": float(t_res.get("total_operating_cost") or 0.0),
+                "selected_option": t_res.get("selected_vehicle") or t_res.get("final_transport_plan"),
+                "decision_reason": f"Carrier assigned: {t_res.get('selected_vehicle', {}).get('vehicle_type')}"
+            }
+            if AGENT_TRANSPORT not in state["completed_agents"]:
+                state["completed_agents"].append(AGENT_TRANSPORT)
+            if AGENT_TRANSPORT in state["pending_agents"]:
+                state["pending_agents"].remove(AGENT_TRANSPORT)
+
+        if w_res:
+            state["agent_outcomes"][AGENT_WAREHOUSE] = {
+                "agent": AGENT_WAREHOUSE,
+                "status": "COMPLETED",
+                "cost": float(w_res.get("cost") or 0.0),
+                "selected_option": w_res.get("selected_option"),
+                "decision_reason": w_res.get("decision_reason", "Facility allocated")
+            }
+            if AGENT_WAREHOUSE not in state["completed_agents"]:
+                state["completed_agents"].append(AGENT_WAREHOUSE)
+            if AGENT_WAREHOUSE in state["pending_agents"]:
+                state["pending_agents"].remove(AGENT_WAREHOUSE)
+
+        if p_res:
+            state["agent_outcomes"][AGENT_PROCESSOR] = {
+                "agent": AGENT_PROCESSOR,
+                "status": "COMPLETED",
+                "cost": float(p_res.get("cost") or 0.0),
+                "selected_option": p_res.get("selected_option") or p_res.get("selected_processor"),
+                "decision_reason": p_res.get("decision_reason", "Mill allocated")
+            }
+            if AGENT_PROCESSOR not in state["completed_agents"]:
+                state["completed_agents"].append(AGENT_PROCESSOR)
+            if AGENT_PROCESSOR in state["pending_agents"]:
+                state["pending_agents"].remove(AGENT_PROCESSOR)
+
+        # Check if contract already finalized or awaiting human approval
+        contract_hash = interrupted_or_done_state.get("contract_hash")
+        if contract_hash:
+            state["workflow_status"] = "COMPLETED"
+            state["final_plan"] = interrupted_or_done_state.get("final_plan")
+            state["last_response"] = f"Master Supply Chain finalized. Contract Hash: {contract_hash[:16]}"
+        else:
+            state["workflow_status"] = "AWAITING_HUMAN_APPROVAL"
+            state["last_response"] = "Supply chain planned. Awaiting human approval to sign digital contract."
+
+        state["updated_at"] = now_iso
+        return await Database.upsert_buyer_workflow_async(state)
+
+    async def approve_and_finalize_contract(
+        self,
+        requirement_id: str,
+        approver: str = "Authorized Signatory",
+        expected_deal_terms: Optional[Dict[str, Any]] = None,
+        is_dry_run: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Resumes the paused LangGraph MasterAgriSupplyChainGraph checkpoint at 'contract_signing',
+        generates the SHA-256 tamper-evident integrity hash, and completes the workflow.
+        
+        Security checks:
+          - Idempotent: Repeated approvals do not generate duplicate contracts.
+          - Stale/Status check: Cannot approve unless workflow is AWAITING_HUMAN_APPROVAL.
+          - Deal-binding verification: Forged or altered terms are rejected.
+          - Dry-run protection: Dry-run workflows do not persist production DB commitments.
+        """
+        state = await self.get_workflow_state(requirement_id=requirement_id)
+        if not state:
+            raise ValueError(f"Workflow not found for requirement: {requirement_id}")
+
+        # 1. Idempotency Check: Return existing completed contract if already finalized
+        if state.get("workflow_status") == "COMPLETED" and state.get("final_plan"):
+            logger.info(f"Workflow {requirement_id} already finalized. Returning existing contract idempotently.")
+            return state
+
+        # 2. Status Validation: Cannot approve if not awaiting approval
+        if state.get("workflow_status") not in ("AWAITING_HUMAN_APPROVAL", "PAUSED"):
+            raise ValueError(f"Cannot approve workflow with status '{state.get('workflow_status')}'. Must be 'AWAITING_HUMAN_APPROVAL'.")
+
+        # 3. Deal-Binding Validation: Prevent approving forged or altered terms
+        if expected_deal_terms:
+            farmer_deal = state.get("farmer_deal") or {}
+            if "crop" in expected_deal_terms and expected_deal_terms["crop"] != (state.get("crop") or farmer_deal.get("crop")):
+                raise ValueError("Deal terms mismatch: crop has been altered!")
+            if "quantity" in expected_deal_terms and float(expected_deal_terms["quantity"]) != float(state.get("quantity") or farmer_deal.get("quantity") or 0):
+                raise ValueError("Deal terms mismatch: quantity has been altered!")
+            if "price" in expected_deal_terms:
+                deal_price = float(farmer_deal.get("final_price") or farmer_deal.get("price") or state.get("target_price") or 0)
+                if abs(float(expected_deal_terms["price"]) - deal_price) > 0.01:
+                    raise ValueError("Deal terms mismatch: price has been altered!")
+
+        from backend.agents.master_graph import get_durable_master_graph
+        graph = await get_durable_master_graph()
+
+        thread_id = f"thread_{requirement_id}"
+        config = {"configurable": {"thread_id": thread_id}}
+
+        # Update state in checkpointer
+        await graph.aupdate_state(
+            config,
+            {
+                "human_approval_status": "APPROVED",
+                "approved_by": approver,
+                "approval_timestamp": datetime.now(timezone.utc).isoformat(),
+                "is_dry_run": is_dry_run,
+            }
+        )
+
+        # Resume execution
+        final_state = await graph.ainvoke(None, config=config)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        state["workflow_status"] = "COMPLETED"
+        from backend.core.security import sign_contract_payload
+        fp = dict(final_state.get("final_plan") or {})
+        contract_data = final_state.get("contract_data") or fp.get("contract_data")
+        contract_hash = final_state.get("contract_hash") or fp.get("contract_hash")
+        contract_signature = final_state.get("contract_signature") or fp.get("contract_signature")
+        if contract_data and (not contract_hash or not contract_signature):
+            contract_hash, contract_signature = sign_contract_payload(contract_data)
+        elif not contract_signature:
+            fallback_payload = {
+                "requirement_id": requirement_id,
+                "contract_id": final_state.get("contract_id") or fp.get("contract_id") or "CTR-UNKN",
+                "approved_by": approver,
+                "crop": state.get("crop"),
+                "quantity": state.get("quantity"),
+            }
+            computed_hash, contract_signature = sign_contract_payload(fallback_payload)
+            contract_hash = contract_hash or computed_hash
+            contract_data = contract_data or fallback_payload
+        contract_hash = contract_hash or "0xUNKN"
+        contract_id = final_state.get("contract_id") or fp.get("contract_id") or "CTR-UNKN"
+        if is_dry_run and not contract_id.startswith("SIM-CTR-"):
+            contract_id = f"SIM-{contract_id}"
+        fp["contract_hash"] = contract_hash
+        fp["contract_signature"] = contract_signature
+        if contract_data:
+            fp["contract_data"] = contract_data
+        fp["contract_id"] = contract_id
+        fp["is_dry_run"] = is_dry_run
+        state["final_plan"] = fp
+
+        state["conversation_context"].append({
+            "timestamp": now_iso,
+            "agent": "HUMAN_APPROVER",
+            "event": "CONTRACT_APPROVED_AND_SIGNED",
+            "message": f"{'[DRY RUN] ' if is_dry_run else ''}Contract {contract_id} approved by {approver}. Hash: {contract_hash}"
+        })
+        state["last_response"] = f"Contract {contract_id} signed successfully (Hash: {contract_hash[:16]})."
+        state["updated_at"] = now_iso
+        try:
+            from backend.core.metrics import CONTRACTS_SIGNED
+            CONTRACTS_SIGNED.labels(is_dry_run=str(bool(is_dry_run)).lower()).inc()
+        except Exception:
+            pass
+
+        if is_dry_run:
+            return state
+
+        return await Database.upsert_buyer_workflow_async(state)
 
 
 # Global singleton instance
